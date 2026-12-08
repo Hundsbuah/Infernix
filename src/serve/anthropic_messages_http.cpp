@@ -1,11 +1,14 @@
 #include "serve/http_server.h"
 
 #include "serve/anthropic_messages.h"
+#include "serve/anthropic_safeguards.h"
 #include "serve/http_stream_driver.h"
 #include "serve/http_transport.h"
 #include "serve/server_tools.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -38,6 +41,9 @@ struct AnthropicResponseState {
         rounds.reserve(kMaximumServerToolRounds);
         round_results.reserve(kMaximumServerToolRounds);
     }
+
+    std::optional<AnthropicSafeguard> safeguard;
+    const RequestJson* safeguard_results() const { return safeguard ? &safeguard->results() : nullptr; }
 
     AnthropicMessagesRequest request;
     AnthropicToolSearchExecutor executor;
@@ -94,6 +100,9 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
         AnthropicResponseState& state;
         const SegmentWriter& on_segment;
         const CallIdentifier& identify;
+        GenerationBackend& service;
+        const std::function<bool()>& cancelled;
+
         std::vector<std::optional<RequestJson>> results; // the current generation's, by call
 
         ServerRoundCalls calls(const GenerationOutcome& outcome) {
@@ -101,11 +110,35 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
             out.calls = identify(outcome);
             results.assign(out.calls.size(), std::nullopt);
             if (outcome.finish_reason == infernix::FinishReason::Cancelled) { return out; }
+            if (state.safeguard) {
+                // A guarded prewarm reviews nothing, executes nothing and stages nothing: it emits no
+                // calls, so the staged results must not keep the calls' size either. That holds
+                // whether or not a local review is available, so it stands before the capability test.
+                if (state.request.prewarm) { results.clear(); return {}; }
+                if (state.safeguard->reviews()) {
+                    // Every name with a definition that still stands: tools[] holds all declared,
+                    // deferred, message-added and loadable definitions; the conversation withdrew a
+                    // name with a tool_removal (its tool_contract_changes entry has no definition).
+                    std::vector<std::string> contract;
+                    for (const auto& tool : state.continuation.tools) {
+                        const auto withdrawn = std::any_of(
+                            state.continuation.tool_contract_changes.begin(),
+                            state.continuation.tool_contract_changes.end(),
+                            [&](const ToolContractChange& change) {
+                                return change.name == tool.name && !change.definition;
+                            });
+                        if (!withdrawn) contract.push_back(tool.name);
+                    }
+                    state.safeguard->review(service, outcome, out.calls, contract, cancelled);
+                }
+            }
             for (std::size_t index = 0; index < out.calls.size(); ++index) {
                 if (state.executor.search_tool(out.calls[index].name) == nullptr) {
                     out.client_calls = true;
                     continue;
                 }
+                if (state.safeguard && state.safeguard->flagged(out.calls[index].id))
+                    throw ApiException({.status = 403, .message = "local safeguard blocked the server tool"});
                 AnthropicToolSearchResult executed = state.executor.execute(out.calls[index]);
                 results[index] = std::move(executed.content);
                 out.results.push_back(std::move(executed.turn));
@@ -116,6 +149,8 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
         [[nodiscard]] bool limit_reached() const noexcept { return false; }
 
         void keep() {
+            if (state.safeguard)
+                state.safeguard->remember_search_results(state.rounds.back().calls, results);
             state.round_results.push_back(std::move(results));
             if (on_segment) { on_segment(state.round_segment(state.rounds.size() - 1U)); }
         }
@@ -131,7 +166,8 @@ void run_anthropic_response(GenerationBackend& service, AnthropicResponseState& 
             case ServerRoundsEnd::ContextWindow: state.stop_reason = "model_context_window_exceeded"; break;
             }
         }
-    } protocol{.state = state, .on_segment = on_segment, .identify = identify};
+    } protocol{.state = state, .on_segment = on_segment, .identify = identify, .service = service,
+               .cancelled = sink ? sink->is_cancelled : is_cancelled};
     run_server_tool_rounds(service, prepared, sink, is_cancelled, prepare_next, state.continuation, state.rounds,
                            state.executor.names(), protocol);
 }
@@ -165,10 +201,23 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         RequestLimits limits;
         limits.default_max_tokens = options_.default_max_tokens;
         limits.claude_code_prompt = options_.claude_code_prompt;
-        const auto body           = parse_json_body(req);
+        bool guard_beta = false;
+        const auto [begin, end] = req.headers.equal_range("anthropic-beta");
+        for (auto it = begin; it != end; ++it) guard_beta |= AnthropicSafeguard::has_beta(it->second);
+        if (guard_beta && req.body.size() > AnthropicSafeguard::max_evidence_bytes)
+            throw ApiException({.status = 413, .message = "safeguarded request exceeds the review budget"});
+        auto body = parse_json_body(req, guard_beta);
         AnthropicMessagesRequest parsed = parse_anthropic_messages_request(body, limits);
         parsed.generation.ngram_session = resolve_ngram_session(req, body, options_);
+        auto safeguard = AnthropicSafeguard::take(
+            body, guard_beta, decide_labels_, options_.decision_lanes,
+            std::chrono::milliseconds(options_.pending_timeout_ms), options_.safeguard_allow_probability,
+            [this, request_id](std::string_view id, std::string_view tool, std::string_view path,
+                               std::string_view outcome) {
+                operational_log_.safeguard_verdict(request_id, id, tool, path, outcome);
+            });
         state = std::make_shared<AnthropicResponseState>(std::move(parsed));
+        state->safeguard = std::move(safeguard);
     } catch (const ApiException& exception) {
         write_anthropic_error(res, exception.error(), request_id);
         return;
@@ -279,10 +328,11 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
             const std::vector<AnthropicResponseSegment> segments = state->segments();
             set_owned_json_content(res,
                                    request.prewarm
-                                       ? make_anthropic_prewarm_response(identity, totals)
+                                       ? make_anthropic_prewarm_response(identity, totals, state->safeguard_results())
                                        : make_anthropic_messages_response(identity, segments, totals,
                                                                           state->stop_reason,
-                                                                          request.hide_thinking, citations.get()),
+                                                                          request.hide_thinking, citations.get(),
+                                                                          state->safeguard_results()),
                                    prepared.lifetime);
         } catch (const ApiException& exception) {
             const ApiError error = normalize_anthropic_error(exception.error());
@@ -361,9 +411,14 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                     output.on_content = [&](const std::string& text) {
                         render_and_write(transport, [&] { return encoder->content_delta(text); });
                     };
-                    output.on_tool_call = [&](const infernix::ToolCallDelta& delta) {
-                        render_and_write(transport, [&] { return encoder->tool_call_delta(delta); });
-                    };
+                    // On a guarded turn only terminal, validated calls may become wire blocks. Text,
+                    // thinking and pings remain live. segment()/finish() emit complete calls with their
+                    // IDs. A server that cannot review withholds nothing, so it streams as ordinary.
+                    if (!state->safeguard || !state->safeguard->reviews()) {
+                        output.on_tool_call = [&](const infernix::ToolCallDelta& delta) {
+                            render_and_write(transport, [&] { return encoder->tool_call_delta(delta); });
+                        };
+                    }
                     output.is_cancelled = [&] { return transport.poll(); };
                     const std::function<bool()> cancelled = [&] { return transport.poll(); };
 
@@ -383,7 +438,7 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
                 if (!record_stream_generation(*lifecycle, totals, stream->cancelled)) { return false; }
                 std::vector<std::string> terminal;
                 try {
-                    terminal = encoder->finish(state->final_segment(), totals, state->stop_reason);
+                    terminal = encoder->finish(state->final_segment(), totals, state->stop_reason, state->safeguard_results());
                     if (auto comment = ngram_generation_comment(state->final_outcome.ngram_archive);
                         !comment.empty()) {
                         terminal.insert(terminal.begin(), std::move(comment));

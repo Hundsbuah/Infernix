@@ -154,10 +154,12 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
                                              const GenerationOutcome& totals,
                                              std::optional<std::string_view> stop_reason,
                                              bool hide_thinking = false,
-                                             const CitationRegistry* citations = nullptr);
+                                             const CitationRegistry* citations = nullptr,
+                                             const RequestJson* safeguard_results = nullptr);
 // A cache pre-warm's response (`max_tokens:0`): no content, `stop_reason:"max_tokens"`, the prompt's usage with
 // its cache reads and writes, and no output tokens (the one token the Engine sampled is left out).
-std::string make_anthropic_prewarm_response(const AnthropicResponseIdentity& identity, const GenerationOutcome& totals);
+std::string make_anthropic_prewarm_response(const AnthropicResponseIdentity& identity, const GenerationOutcome& totals,
+                                            const RequestJson* safeguard_results = nullptr);
 std::string make_anthropic_count_tokens_response(int input_tokens);
 
 class AnthropicMessagesStream {
@@ -205,7 +207,8 @@ public:
     std::vector<std::string> finish(const GenerationOutcome& outcome);
     std::vector<std::string> finish(const AnthropicResponseSegment& final_segment,
                                     const GenerationOutcome& totals,
-                                    std::optional<std::string_view> stop_reason);
+                                    std::optional<std::string_view> stop_reason,
+                                    const RequestJson* safeguard_results = nullptr);
     std::string error(const ApiError& api_error) const;
 
 private:

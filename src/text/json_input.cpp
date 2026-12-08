@@ -16,7 +16,8 @@ std::string escape(std::string_view key) {
 
 class NumberSax {
 public:
-    explicit NumberSax(ParsedJsonNumbers& result) : result_(result), dom_(result.value) {}
+    NumberSax(ParsedJsonNumbers& result, bool unique_keys)
+        : result_(result), dom_(result.value), unique_keys_(unique_keys) {}
 
     bool null() {
         scalar();
@@ -59,15 +60,19 @@ public:
     bool start_object(std::size_t size) {
         enter();
         stack_.push_back({});
+        if (unique_keys_) keys_.emplace_back();
         return dom_.start_object(size);
     }
 
     bool key(Json::string_t& value) {
+        if (unique_keys_ && !keys_.back().insert(value).second)
+            throw std::invalid_argument("duplicate JSON object member");
         stack_.back().key = value;
         return dom_.key(value);
     }
 
     bool end_object() {
+        if (unique_keys_) keys_.pop_back();
         stack_.pop_back();
         advance();
         return dom_.end_object();
@@ -134,6 +139,8 @@ private:
     using InputAdapter =
         decltype(nlohmann::detail::input_adapter(std::declval<std::string_view>()));
     nlohmann::detail::json_sax_dom_parser<Json, InputAdapter> dom_;
+    bool unique_keys_;
+    std::vector<std::set<std::string>> keys_;
     std::vector<Frame> stack_;
 };
 
@@ -175,9 +182,9 @@ std::optional<std::string> find(const Json& node, const std::string& path, const
 }
 } // namespace
 
-ParsedJsonNumbers parse_json_numbers(std::string_view source) {
+ParsedJsonNumbers parse_json_numbers(std::string_view source, bool unique_keys) {
     ParsedJsonNumbers parsed;
-    NumberSax sax(parsed);
+    NumberSax sax(parsed, unique_keys);
     Json::sax_parse(source, &sax);
     return parsed;
 }

@@ -816,15 +816,17 @@ its real role.
 
 ### Claude Code auto mode
 
-Claude Code's auto mode adds requests of its own beside the conversation. Its server-side review
-sends a `safeguards` object, which Infernix ignores like any field it does not implement; a
-reviewed response that carries no `safeguard_results`, which Infernix never sends, makes Claude
-Code classify locally for the rest of that session, so the review costs at most one request per
-session and `CLAUDE_CODE_AUTO_MODE_SERVER=0` skips it. Auto mode also puts System turns into the
-middle of the conversation, which the role lowering above accepts: Infernix answers those requests
-with the turn rendered under the User role instead of refusing them, so the client has no reason
-to stop sending them. The classifier works with `--no-thinking`; give it a model with
-`CLAUDE_CODE_AUTO_MODE_MODEL`.
+Claude Code's auto mode adds requests of its own beside the conversation. With a reserved decision
+lane (`--decision-lanes 1` in the model profile's serve arguments) Infernix answers the server-side
+review natively ([safety review](serving.md#claude-code-auto-mode-safety-review)); without one the
+request still runs and Infernix reports `status.type: "unsupported"`, which says only that no review
+happened here. Whether Claude Code then classifies with its own model is the client's own decision
+and depends on its version and configuration — that review is optional, and some gateway
+configurations have none — so this profile does not promise the review continues elsewhere. Auto mode also puts
+System turns into the middle of the conversation, which the role lowering above accepts: Infernix
+answers those requests with the turn rendered under the User role instead of refusing them, so the
+client has no reason to stop sending them. The client's classifier works with `--no-thinking`; give
+it a model with `CLAUDE_CODE_AUTO_MODE_MODEL`.
 
 ## Loop adapter
 

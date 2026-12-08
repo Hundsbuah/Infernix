@@ -96,9 +96,15 @@ struct ServeOptions {
     bool q8_weights                = false; // EngineOptions::q8_weights
     bool embedding_host            = false; // EngineOptions::embedding_host
     std::uint32_t max_concurrency      = 1;
-    // --decision-lanes: lanes beside max_concurrency that only /v1/decide questions take
+    // --decision-lanes: lanes beside max_concurrency for decisions (/v1/decide and Messages safeguards)
     // (EngineOptions::decision_lanes; the Engine runs max_concurrency + decision_lanes lanes).
     std::uint32_t decision_lanes       = 0;
+    // --safeguard-allow-probability P: the absolute full-vocabulary probability a Messages
+    // safeguard review must measure on the allow side in either of its two readouts to clear a
+    // proposed action (withholding requires both framings to withhold); parsed to 0.5..0.99, the
+    // only accepted values: 0 would reduce the check to a bare argmax and 1 would clear only what
+    // one framing scores as certain, so neither is offered. Deterministic vetoes ignore it.
+    float safeguard_allow_probability  = 0.90F;
     // --prefill-groups on|off (infernix::EngineOptions::prefill_groups).
     bool prefill_groups                = true;
     // At most kMaximumPendingRequests: the HTTP pool starts a worker for each admitted or pending request.

@@ -116,6 +116,11 @@ struct DecideRequest {
                                                     const DecideQuestion& question,
                                                     std::span<const DecideLabel> labels);
 
+// Shared execution settings for a decision on the loaded model. With no labels a generated
+// primitive installs its own token schedule instead.
+[[nodiscard]] GenerationRequest make_decision_readout(std::vector<ChatTurn> messages,
+                                                      std::span<const DecideLabel> labels);
+
 // The answer object for one question from its options' log-probabilities, in option order.
 [[nodiscard]] RequestJson decide_answer(const DecideQuestion& question,
                                         std::span<const float> logprobs);

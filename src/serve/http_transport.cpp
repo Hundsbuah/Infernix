@@ -55,13 +55,17 @@ std::string ngram_generation_comment(const NgramArchiveStats& stats) {
     return ": infernix-draft-generation: " + std::to_string(stats.generation) + "\n\n";
 }
 
-RequestJson parse_json_body(const httplib::Request& request) {
+RequestJson parse_json_body(const httplib::Request& request, bool strict_evidence) {
     text::ParsedJsonNumbers parsed;
     try {
-        parsed = text::parse_json_numbers(request.body);
+        parsed = text::parse_json_numbers(request.body, strict_evidence);
     } catch (const text::JsonNestingError& error) {
         bad_request(std::string("request body ") + error.what());
+    } catch (const std::invalid_argument& error) {
+        bad_request(std::string("request body ") + error.what());
     } catch (const std::exception&) { bad_request("request body is not valid JSON"); }
+    if (strict_evidence && !parsed.inexact_numbers.empty())
+        bad_request("safeguard evidence contains a number whose value cannot be preserved", "safeguards");
     validate_schema_number_input(parsed);
     return std::move(parsed.value);
 }

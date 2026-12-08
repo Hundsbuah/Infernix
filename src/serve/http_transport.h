@@ -96,7 +96,7 @@ void render_and_write(SseTransport& transport, Render&& render) {
     } catch (const std::exception& exception) { throw ResponseRenderFailure(exception.what()); }
 }
 
-RequestJson parse_json_body(const httplib::Request& request);
+RequestJson parse_json_body(const httplib::Request& request, bool strict_evidence = false);
 [[nodiscard]] bool client_disconnected(const httplib::Request& request);
 
 void prepare_sse_response(httplib::Response& response);

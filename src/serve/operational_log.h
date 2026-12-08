@@ -62,6 +62,11 @@ public:
     void http_failure(std::string_view endpoint, const RequestFailure& failure,
                       std::string_view request_id = {}) const;
     void engine_capacity(const GenerationService& service) const;
+    // One safeguard decision: the gate that settled it (`model`, `contract`, `veto`, `media`,
+    // `allow`) and the verdict. Redacted by construction — a safeguarded action's arguments and
+    // the review evidence are request content this log never carries.
+    void safeguard_verdict(std::string_view request_id, std::string_view tool_use_id,
+                           std::string_view tool, std::string_view gate, std::string_view outcome) const;
     void warmup_started() const;
     void warmup_complete(double seconds) const;
     void warmup_failure(double seconds, std::string_view detail) const;

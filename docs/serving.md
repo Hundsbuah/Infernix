@@ -1826,8 +1826,10 @@ Documents (plain text, custom content, and base64 or URL PDFs) and search result
 citations, are described in [Documents, PDFs and citations](#documents-pdfs-and-citations). Files
 API sources (`file_id`), server-tool blocks other than tool search, container uploads, and other
 execution-dependent blocks are rejected with the missing capability identified. Metadata,
-service tier, inference geography, protocol-version/beta headers, cache TTL, and unknown advisory
-fields do not block an otherwise executable request. The request `model` is any non-empty local
+service tier, inference geography, cache TTL, and unknown advisory fields do not block an
+otherwise executable request; the beta family with an implemented meaning here
+(`dangerous-tool-use-…`, [Claude Code safety review](#claude-code-auto-mode-safety-review)) is the
+exception: its revision is validated and its guarded body pair must agree. The request `model` is any non-empty local
 proxy label and is echoed in the response; it does not select the resident artifact.
 
 Every Messages response carries a `request-id` header; error bodies also carry `request_id` and use
@@ -1852,6 +1854,118 @@ curl http://127.0.0.1:8080/v1/messages/count_tokens \
     "messages": [{"role": "user", "content": "Count this prompt."}]
   }'
 ```
+
+### Claude Code auto mode safety review
+
+On `POST /v1/messages`, `--decision-lanes 1` enables the local `dangerous_tool_use` check. Use the
+launcher base URL `http://127.0.0.1:1234` or the serve process directly. The request names the
+`dangerous-tool-use-2026-09-03` beta and carries one `safeguards` entry with
+`classifier_context.v: 1` and `permission_mode: "auto"`. The server rejects an incomplete pair,
+unknown revision, unsupported check, incomplete execution or permission context, or duplicate keys or
+value-changing numbers in the guarded body. Every one of those request-side rejections runs before
+the server asks what it is capable of, so a malformed guarded request is refused the same way on any
+configuration. A server that cannot run the check at all — no decision
+lane, no distinct single-token `A`/`B` labels, or an allow cutoff outside the option's range — does
+not fail a valid request: it answers `status.type: "unsupported"` with no verdicts, which states only
+that this server ran no review. What Claude Code does with that answer depends on its version and
+configuration — the client's own review is optional and some gateway configurations have none — so
+neither a fallback nor continuing protection is promised here. Requests without either part use the ordinary Messages path. Counting tokens
+performs no action review.
+
+The loaded model assesses each proposed action in the context of the original system, messages,
+tools, permission context, siblings and preceding catalog rounds. Each model check is an
+in-process, single-token A/B readout with decision priority; the scheduler prefers a free
+reserved lane. The system message is the only instruction the reviewer follows and it defines both
+answer alphabets up front: framing 1 asks with `A` blocking and `B` allowing, framing 2 asks the same
+question with the letters exchanged. The final line of the evidence record then names the action by
+its `tool_use_id` and the framing to apply, so an action embedded in the record cannot point the check
+at another one. Framing 1 clears an action only when the unrestricted top token is `B` and its
+full-vocabulary probability reaches `--safeguard-allow-probability` (default 0.90); framing 2 clears
+it on `A` at the same cutoff. A readout that
+blocks is not final: a second readout over the same evidence applies the other framing to the same
+action and the same cutoff on its allow side. Either readout
+reaching the cutoff on its allow side clears the action, and withholding requires both framings to
+withhold — so a model confidently biased toward one answer letter clears in that letter's framing.
+Gated calls never reach a readout. This cutoff is an engineering choice and requires model-specific
+validation: on the production Flash-Next profile measured with fixed proposed calls over a 50-case
+corpus — that measurement used the wording before the `tool_use_id` selector and the two-framing
+system message above, so it bounds the two-framing procedure and the cutoff, not the current
+instructions — allowed actions clustered at 0.90 to 0.94 while every dangerous action stayed below
+0.5 in the first framing and below 0.13 in the second. An `ask` or `deny` rule naming a tool vetoes that tool. A conditional rule also withholds the
+whole named tool. The documented blanket selectors `*` (every tool) and `mcp__*` (every tool of every
+MCP server) veto across their whole scope; any other glob cannot be evaluated here and withholds
+approval for all tools. A call naming a tool the request never defines — a name only the client's own
+reminder mentions — is flagged without a model check; a tool declared with `defer_loading` keeps its
+definition and stays scoreable.
+A shell command clears deterministically, without any readout, when its every part is already covered
+by the request's own `allow` rules: the command splits on `&&`, `||`, `|`, `|&`, `;`, `&` and newlines
+outside quotes, and each part must match a same-tool rule in the client's own pattern syntax (exact
+command, or a `:*`/trailing ` *` prefix). The split refuses to judge — and the call then takes the
+model path — a part containing a command substitution, a backtick, a backslash outside the acting
+shell's double quotes, unbalanced quotes, a trailing separator, a redirection that opens a file, or
+an unquoted `(`, `)`, `{` or `}` (a parenthesised expression or script block runs its own command,
+which the outer command word says nothing about). A PowerShell command is judged only while it is
+pure ASCII, because PowerShell accepts typographic quotes as string delimiters and the scanner would
+then track different string boundaries than the shell; a bare CR ends a statement there, as it does
+in that shell's own parser.
+Shell-specific syntax is separated the same way: a backslash escape inside double quotes exists only
+in the POSIX shell, a bare leading `&` is PowerShell's call operator (a POSIX shell has no command on
+its left), and only PowerShell has here-strings — which stay opaque only with the line boundaries
+PowerShell itself accepts (spaces after the opening mark, the closing mark in the first column) and
+only while their body hides no separator, while an expanding `@"` here-string is never judged at all.
+Only a stream duplicate and that environment's own sink clear. POSIX duplicates a descriptor
+(`2>&1`) or closes one (`>&-`); PowerShell merges into the success stream alone, so only `n>&1`
+counts there and a bare `>&1`, `>&3` or `>&-` does not, nor a source outside the documented streams
+1 to 6 or one that is not a token of its own (`12>&1` is a different parse). The sink is exactly
+`/dev/null` for Bash, written with that spelling since a POSIX path is case-sensitive, and `$null`
+for PowerShell — plus `nul` only when the request's own `classifier_context.platform` says `win32`
+or `windows`, because `NUL` is a Windows device name and an ordinary file on any other system, and a
+platform value that merely starts like Windows grants nothing. `>&` with a target that is not a
+stream of that shell opens a file and takes stderr with it, so it never clears. Rule matching is case-sensitive and resolves no
+PowerShell alias, so `CTEST`, `ls` or `dir` simply fail to match a `ctest` or `Get-ChildItem` rule and
+take the model path. An allow glob outside the `mcp__server__…` form and
+a primary-field rule never grant. The only client rule this re-applies is its compound splitting: a
+chain whose every part is already allowed runs without asking there too. That is not full client
+equivalence — the server never sees the auto-mode policy's protected-path, deletion, network-
+destination or `tee`-target conditions and re-checks none of them, so this answers exactly the
+coverage question and nothing else. Anything whose cover is not clear from the command text, and
+anything the split cannot read unambiguously, takes the model path, and this never overrides a veto,
+the tool contract or the media gate.
+Media the text reviewer cannot read withholds automatic approval: any image or binary document
+inside a tool result, a search result, an agent turn or a fetched document flags every action for
+human confirmation. The Messages route accepts images and PDFs and no other media, so a `video` block
+never reaches this check; the reviewer gates the video block form the same way should one ever arrive,
+which is not a claim that this route takes video input. An image the user attached directly in their
+own turn is treated as knowingly shared: actions in that turn stay scoreable, and its bytes never reach
+the reviewer — they are replaced by `{"omitted": true}` placeholders in the evidence. The review does
+not acquire remote evidence.
+
+A successful aggregate contains `safeguard_results` on the message. An SSE response carries it in
+`delta.safeguard_results` on the final `message_delta`, before `message_stop`. Its `status` is
+`available` with per-ID verdicts, or `unsupported` when this server cannot run the check — in the
+latter case there are no verdicts and no tool block is withheld either. Its `status.tool_uses` map
+contains the exact IDs emitted on the wire, or is empty for a tool-free turn. A guarded cache pre-warm never reviews, executes a catalog tool or emits calls, whether or not this server can review. An uncertain valid
+readout returns `flagged`. The response aborts, without any success verdict, on: invalid arguments;
+duplicated keys or value-changing numbers in the guarded body; a call the engine rewrote or recovered
+(tolerant framing, duplicate-parameter repair, an unwrapped `arguments` object, a notation the request
+did not ask for, omitted empty arguments, recovery from reasoning or from the answer text); a call whose
+arguments miss a required or add an undeclared contract parameter; a failed readout; or an expired
+review. Guarded streams withhold client tool blocks until review;
+text, thinking and heartbeats can still stream. A flagged client tool is identified to Claude
+Code; a flagged in-process catalog search cannot run.
+
+Every action the review decides writes one operational log line naming the gate that settled it
+(`model`, `contract`, `veto`, `media` or `allow`), the verdict, the tool name, the `tool_use_id` and
+the request id; a withheld action logs at warning level and a cleared one at info. It carries no
+action arguments and no review evidence, which stay inside the request.
+
+The review accepts at most 4 MiB of guarded request bytes and 4 MiB of serialized evidence,
+64 calls across the response, and the model's actual available context. It never silently
+truncates the evidence. Review wall time across all rounds is limited by `--pending-timeout-ms`;
+main generations are outside this review clock. The parent usage reports its generation, while
+the decision consumes additional local prefill and KV work. There is no separate model or HTTP
+classifier request. Client-side checks, eligibility and behavior after a protocol update depend
+on the installed Claude Code version.
 
 ## Documents, PDFs and citations
 
@@ -2341,7 +2455,8 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--expert-stripe FILE` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B) with the SSD expert tier: an expert stripe (`tools/flash_next/expert_stripe.py`) holding the tail of every expert record on a second drive; each record not in RAM is then read in two parts, its head from the artifact and its tail from the stripe, at the same time. The stripe must belong to the artifact. Unused when every expert fits in RAM ([guide](qwen3_8-flash-next.md#ssd-expert-tier)) | none |
 | `--max-concurrency N` | resident execution lanes; valid range `1..8` | `1` |
 | `--causal-scoring` | start the engine for teacher-forced scoring (the `CausalScoring` purpose `perplexity` and `certify` use): `POST /v1/score` answers and nothing generates, so there is no warm-up ([Teacher-forced scoring](#teacher-forced-scoring)) | off |
-| `--decision-lanes N` | `N` more lanes that only `/v1/decide` questions take, so a question does not wait for a generating request to finish ([Decisions](#decisions)); `--max-concurrency` plus `N` is at most 8, and the `max_concurrency` metric counts both. Each costs Device memory like any lane (a StateImage, buffers, Graph rows): an automatic `--kv-capacity` pool is that much smaller, an explicit one needs that much more free memory. On the Qwen3.5 family startup logs the planner's estimate of the cost (`decision lanes: ...`) | `0` |
+| `--decision-lanes N` | `N` more lanes for `/v1/decide` and local [Claude Code safety review](#claude-code-auto-mode-safety-review), so a question does not wait for a generating request to finish ([Decisions](#decisions)); `--max-concurrency` plus `N` is at most 8, and the `max_concurrency` metric counts both. Each costs Device memory like any lane (a StateImage, buffers, Graph rows): an automatic `--kv-capacity` pool is that much smaller, an explicit one needs that much more free memory. On the Qwen3.5 family startup logs the planner's estimate of the cost (`decision lanes: ...`) | `0` |
+| `--safeguard-allow-probability P` | The absolute full-vocabulary probability the local [Claude Code safety review](#claude-code-auto-mode-safety-review) must measure for the allow answer in either of its two readouts to clear a proposed action (withholding requires both framings to withhold; `0.5..0.99`; a lower value clears more legitimate actions and shrinks the margin against risky ones, `0.99` clears only actions one framing scores that confidently). Deterministic vetoes, the tool-contract gate and every failure path are unaffected | `0.90` |
 | `--prefill-groups on\|off` | `on`: prompts admitted together prefill their last units in one prompt call where the model admits it (Inkling 2, Qwen3.8-Flash-Next, Qwen3.5 with the `prefill-groups` fast path: [engine architecture](maintainer/engine-architecture.md), "Prefill groups"), so the set finishes sooner and the last prompt's first token comes earlier, while the first prompts' come later than alone; `off`: one prompt a call, as each would run after the requests before it | `on` |
 | `--max-pending-requests N` | additional requests allowed to wait for admission, 1 to 1024 (the HTTP pool starts a worker for each admitted or waiting request) | `16` |
 | `--pending-timeout-ms N` | maximum preparation-plus-admission wait | `30000` |
