@@ -347,11 +347,24 @@ struct Frontend::Impl {
 
     // The render before image expansion (one placeholder an image), its images in `media`.
     [[nodiscard]] Rendered render(const PromptInput& input, std::size_t max_tokens,
-                                  std::vector<const OwnedMedia*>& media) const {
+                                  std::vector<const OwnedMedia*>& media,
+                                  const PreparationControl& control) const {
         const Json ctx = context(input, media);
         text::TemplateOutput rendered;
+        // A long template render is host-side preparation work, so the request's deadline and
+        // cancellation apply inside it like they do to image preparation.
+        const text::TemplateRenderOptions execution{.checkpoint = [&control] {
+            if (control.cancellation.requested()) {
+                throw RequestError(RequestErrorKind::Cancelled,
+                                   "inference request was cancelled during chat-template rendering");
+            }
+            if (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline) {
+                throw RequestError(RequestErrorKind::QueueTimeout,
+                                   "inference request expired during chat-template rendering");
+            }
+        }};
         try {
-            rendered = tmpl.render(ctx);
+            rendered = tmpl.render(ctx, execution);
         } catch (const RequestError&) {
             throw;
         } catch (const std::exception& error) {
@@ -482,7 +495,7 @@ Frontend::Frontend(const FrontendResources& resources, FrontendOptions options)
 
 Frontend::Rendered Frontend::render(const PromptInput& input, std::size_t max_tokens) const {
     std::vector<const OwnedMedia*> media;
-    Rendered rendered = impl_->render(input, max_tokens, media);
+    Rendered rendered = impl_->render(input, max_tokens, media, PreparationControl{});
     if (!media.empty()) { rendered.ids = impl_->expand(rendered.ids, impl_->geometry_cells(media)).ids; }
     return rendered;
 }
@@ -511,7 +524,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     const auto start  = Clock::now();
     const auto limit  = static_cast<std::size_t>(impl_->max_context) + 1U;
     std::vector<const OwnedMedia*> media;
-    Rendered rendered = impl_->render(input, limit, media);
+    Rendered rendered = impl_->render(input, limit, media, control);
     const auto encoded = Clock::now();
     const bool exact   = rendered.ids.size() < limit;
     if (rendered.ids.size() > impl_->max_context) { context_exceeded(rendered.ids.size(), impl_->max_context, exact); }
@@ -579,10 +592,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     return PreparedPrompt(std::move(data));
 }
 
-std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl&) const {
+std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
     const auto limit = static_cast<std::size_t>(impl_->max_context) + 1U;
     std::vector<const OwnedMedia*> media;
-    const Rendered rendered = impl_->render(input, limit, media);
+    const Rendered rendered = impl_->render(input, limit, media, control);
     const bool exact        = rendered.ids.size() < limit;
     std::size_t total       = rendered.ids.size();
     if (!media.empty() && total <= impl_->max_context) {

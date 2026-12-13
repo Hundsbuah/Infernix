@@ -2739,8 +2739,9 @@ int test_auto_mode_classifier_body() {
     return failures;
 }
 
-// Claude Code auto mode's server-side review additionally carries a safeguards object; Infernix
-// ignores it like every field it does not implement, leaving the rest of the request untouched.
+// The Messages parser ignores a safeguards value like every field it does not implement, leaving
+// the rest of the request untouched. The route-level pairing and array-shape contract for guarded
+// traffic is enforced in the Messages route and pinned by tests/test_http_anthropic_safeguards.cpp.
 int test_auto_mode_server_review_safeguards_body() {
     Json body        = base_request();
     body["thinking"] = Json{{"type", "disabled"}};

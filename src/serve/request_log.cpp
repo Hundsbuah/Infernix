@@ -104,7 +104,9 @@ Json tool_call_parse_json(const infernix::ToolCallParseDiagnostics& diagnostics)
                 {"fallback_reason",
                  infernix::tool_call_parse_fallback_reason_name(diagnostics.fallback_reason)},
                 {"tolerant_recovered", diagnostics.tolerant_recovered},
-                {"recovered_from_reasoning", diagnostics.recovered_from_reasoning}};
+                {"recovered_from_reasoning", diagnostics.recovered_from_reasoning},
+                {"heuristic_value_repairs", diagnostics.heuristic_value_repairs},
+                {"duplicate_envelope_fields", diagnostics.duplicate_envelope_fields}};
 }
 
 std::string tool_choice_name(const ToolChoice& choice) {

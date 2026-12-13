@@ -444,7 +444,8 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
                                              std::span<const AnthropicResponseSegment> segments,
                                              const GenerationOutcome& totals,
                                              std::optional<std::string_view> stop_reason,
-                                             bool hide_thinking, const CitationRegistry* citations) {
+                                             bool hide_thinking, const CitationRegistry* citations,
+                                             const RequestJson* safeguard_results) {
     if (segments.empty()) { throw std::logic_error("Anthropic response has no generation"); }
     OrderedJson content = OrderedJson::array();
     for (const AnthropicResponseSegment& segment : segments) {
@@ -477,11 +478,12 @@ std::string make_anthropic_messages_response(const AnthropicResponseIdentity& id
     if (final_outcome.constraint)
         response["constraint"] = product::constraint_observation_json(final_outcome.constraint);
     response["timings"] = timings_json(outcome_timings(totals));
+    if (safeguard_results) response["safeguard_results"] = *safeguard_results;
     return response.dump();
 }
 
 std::string make_anthropic_prewarm_response(const AnthropicResponseIdentity& identity,
-                                            const GenerationOutcome& totals) {
+                                            const GenerationOutcome& totals, const RequestJson* safeguard_results) {
     Json usage                     = final_usage(totals);
     usage["output_tokens"]         = 0;
     usage["output_tokens_details"] = Json{{"thinking_tokens", 0}};
@@ -494,6 +496,7 @@ std::string make_anthropic_prewarm_response(const AnthropicResponseIdentity& ide
                          {"stop_sequence", nullptr},
                          {"usage", usage}};
     response["timings"] = timings_json(outcome_timings(totals));
+    if (safeguard_results) response["safeguard_results"] = *safeguard_results;
     return response.dump();
 }
 
@@ -821,7 +824,8 @@ std::vector<std::string> AnthropicMessagesStream::finish(const GenerationOutcome
 
 std::vector<std::string> AnthropicMessagesStream::finish(const AnthropicResponseSegment& final_segment,
                                                          const GenerationOutcome& totals,
-                                                         std::optional<std::string_view> stop_reason) {
+                                                         std::optional<std::string_view> stop_reason,
+                                                         const RequestJson* safeguard_results) {
     if (!started_ || finished_) { throw std::logic_error("invalid Anthropic stream finish state"); }
     validate_segment(final_segment);
     const GenerationOutcome& outcome = *final_segment.outcome;
@@ -834,6 +838,7 @@ std::vector<std::string> AnthropicMessagesStream::finish(const AnthropicResponse
                   {"usage", final_usage(totals)}};
     if (outcome.constraint)
         terminal["constraint"] = product::constraint_observation_json(outcome.constraint);
+    if (safeguard_results) terminal["delta"]["safeguard_results"] = *safeguard_results;
     terminal["timings"] = timings_json(outcome_timings(totals));
     events.push_back(event("message_delta", std::move(terminal)));
     events.push_back(event("message_stop", Json{{"type", "message_stop"}}));

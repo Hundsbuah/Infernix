@@ -84,7 +84,19 @@ public:
         s.thinking_control        = std::make_shared<const std::vector<TokenId>>(std::vector{markers.end_message});
         if (tools.is_array()) {
             auto names = std::make_shared<ink::ToolNames>();
-            for (const auto& name : tools) { names->declared.insert(name.get<std::string>()); }
+            for (const auto& tool : tools) {
+                if (tool.is_string()) { names->declared.insert(tool.get<std::string>()); continue; }
+                // The object form carries the full declaration the session's own checks read.
+                ink::DeclaredTool d;
+                d.name = tool.at("name").get<std::string>();
+                if (tool.contains("parameters")) { d.parameters = tool.at("parameters").dump(); }
+                if (tool.contains("required")) {
+                    for (const auto& r : tool.at("required")) { d.required.push_back(r.get<std::string>()); }
+                }
+                d.strict = tool.value("strict", false);
+                names->declared.insert(d.name);
+                names->tools.push_back(std::move(d));
+            }
             s.tools = std::move(names);
         }
         return s;
@@ -192,6 +204,89 @@ void rule_cases(const Harness& h) {
     const auto& k = h.markers;
     const std::vector<TokenId> M{k.message_model}, CT{k.thinking}, CX{k.content[0]}, CJ{k.tool_call},
         E{k.end_message}, EOS{k.end_of_turn};
+
+    { // An envelope that repeats `name` or `args` (the loop keeps the last of each by design): the
+      // serving review gate reads its verdict from the diagnostics, so the repeats must be counted.
+        auto s = h.settings(Json::array({"lookup"}));
+        ink::OutputSession session(std::move(s));
+        const auto ids  = cat({M, CJ, h.encode(R"({"name":"other","name":"lookup","args":{"q":1},"args":{"q":2}})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 3, false);
+        check(turn.calls.size() == 1 && turn.calls[0].name == "lookup" &&
+                  Json::parse(turn.calls[0].arguments_json) == Json{{"q", 2}},
+              "duplicate envelope: the kept name or args differ");
+        const auto d = session.tool_call_parse_diagnostics();
+        check(d.duplicate_envelope_fields == 2 && d.structured_call_count == 1,
+              "duplicate envelope fields were not counted in the diagnostics");
+    }
+    { // A clean envelope's diagnostics stay untouched by the counter.
+        auto s = h.settings(Json::array({"lookup"}));
+        ink::OutputSession session(std::move(s));
+        const auto ids  = cat({M, CJ, h.encode(R"({"name":"lookup","args":{"q":1}})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 1, true);
+        check(turn.calls.size() == 1 && session.tool_call_parse_diagnostics().duplicate_envelope_fields == 0,
+              "a clean envelope reported duplicate fields");
+    }
+    { // The same repeat written with an escaped key (RFC 8259 §8.3): the review contract aborts on a
+      // repeated envelope member whatever the spelling, so the decoded duplicate must count. What
+      // the engine delivers stays the plain-spelled member (the parser's own choice, unchanged).
+        ink::OutputSession session(h.settings(Json::array({"lookup"})));
+        const auto ids  = cat({M, CJ, h.encode(R"({"name":"lookup","\u006eame":"lookup","args":{"q":1}})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 1, false);
+        check(turn.calls.size() == 1 && turn.calls[0].name == "lookup" &&
+                  session.tool_call_parse_diagnostics().duplicate_envelope_fields == 1,
+              "an escaped duplicate name was not counted");
+    }
+    { // Reversed order, and the escaped `args` repeat.
+        ink::OutputSession session(h.settings(Json::array({"lookup"})));
+        const auto ids  = cat({M, CJ, h.encode(R"({"name":"other","\u006eame":"evil","name":"lookup","args":{"q":1}})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 1, false);
+        check(turn.calls.size() == 1 && turn.calls[0].name == "lookup" &&
+                  session.tool_call_parse_diagnostics().duplicate_envelope_fields == 2,
+              "the escaped repeat in the other position was not counted");
+        ink::OutputSession session2(h.settings(Json::array({"lookup"})));
+        const auto ids2  = cat({M, CJ,
+                                h.encode(R"({"name":"lookup","args":{"q":1},"\u0061rgs":{"q":2}})"), E, EOS});
+        const Turn turn2 = Harness::run(session2, ids2, 1, false);
+        check(turn2.calls.size() == 1 && Json::parse(turn2.calls[0].arguments_json) == Json{{"q", 1}} &&
+                  session2.tool_call_parse_diagnostics().duplicate_envelope_fields == 1,
+              "an escaped duplicate args was not counted or changed what is delivered");
+    }
+    { // A single escaped spelling is no repeat: it stays unassigned (the engine never delivered it
+      // before), and an escaped key that decodes to neither member changes nothing.
+        ink::OutputSession session(h.settings(Json::array({"lookup"})));
+        const auto ids  = cat({M, CJ, h.encode(R"({"name":"lookup","args":{"q":1},"\u0078":1})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 1, false);
+        check(turn.calls.size() == 1 && session.tool_call_parse_diagnostics().duplicate_envelope_fields == 0,
+              "an escaped unrelated key was treated as an envelope member");
+        ink::OutputSession session2(h.settings(Json::array({"lookup"})));
+        const auto ids2  = cat({M, CJ, h.encode(R"({"na\u006d\u0435":"lookup","args":{"q":1}})"), E, EOS});
+        const Turn turn2 = Harness::run(session2, ids2, 1, false);
+        check(turn2.calls.empty() && session2.tool_call_parse_diagnostics().duplicate_envelope_fields == 0,
+              "a lone escaped name became a call");
+    }
+    { // A free-output call carrying a member the declaration does not name (the other family counts
+      // the same shape and the review contract aborts on it): reported, and a clean call is not.
+        const Json schema{Json{{"name", "edit"},
+                               {"parameters", Json{{"type", "object"},
+                                                   {"properties", Json{{"old", Json{{"type", "string"}}}}}}}}};
+        ink::OutputSession session(h.settings(Json::array({schema})));
+        const auto ids  = cat({M, CJ, h.encode(R"({"name":"edit","args":{"old":"a","side":2}})"), E, EOS});
+        const Turn turn = Harness::run(session, ids, 1, false);
+        check(turn.calls.size() == 1 && session.tool_call_parse_diagnostics().schema_mismatch_arguments == 1,
+              "an undeclared extra parameter was not reported");
+        ink::OutputSession clean(h.settings(Json::array({schema})));
+        const auto ids2  = cat({M, CJ, h.encode(R"({"name":"edit","args":{"old":"a"}})"), E, EOS});
+        const Turn turn2 = Harness::run(clean, ids2, 1, false);
+        check(turn2.calls.size() == 1 && clean.tool_call_parse_diagnostics().schema_mismatch_arguments == 0,
+              "an in-schema call was reported as mismatching");
+        ink::OutputSession bare(h.settings(Json::array(
+            {Json{{"name", "edit"}, {"parameters", Json{{"type", "object"}}}}
+            })));
+        const auto ids3  = cat({M, CJ, h.encode(R"({"name":"edit","args":{"a":1}})"), E, EOS});
+        const Turn turn3 = Harness::run(bare, ids3, 1, false);
+        check(turn3.calls.size() == 1 && bare.tool_call_parse_diagnostics().schema_mismatch_arguments == 1,
+              "a schema naming no properties admitted an argument silently");
+    }
 
     { // A content stop string, split over tokens, in rounds of one: the content up to it, the matched string.
         auto s = h.settings(nullptr);

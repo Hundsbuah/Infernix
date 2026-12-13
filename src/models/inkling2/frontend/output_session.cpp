@@ -219,9 +219,11 @@ class CallJson {
 public:
     explicit CallJson(std::string_view text) : s_(text) {}
 
-    // The top-level object's "name" string token and "args" value text (the last of a repeated member); false when the
-    // text is not one JSON object.
-    bool members(std::string_view& name, std::string_view& args) {
+    // The top-level object's "name" string token and "args" value text (the last of a repeated
+    // member, counted into `duplicates`: keeping the last is the parser's choice, not the model's);
+    // false when the text is not one JSON object.
+    bool members(std::string_view& name, std::string_view& args, int& duplicates) {
+        bool name_seen = false, args_seen = false;
         ws();
         if (!take('{')) { return false; }
         ws();
@@ -237,8 +239,25 @@ public:
                 const std::size_t value_at = i_;
                 if (!value(0)) { return false; }
                 const std::string_view text = s_.substr(value_at, i_ - value_at);
-                if (key_token == "\"name\"") { name = text; }
-                if (key_token == "\"args\"") { args = text; }
+                // A key written with escapes decodes to the same name (RFC 8259 §8.3), so it repeats
+                // the envelope member a plain spelling names: the repeat counts whatever the
+                // spelling, because the review contract aborts on a repeated member. What the
+                // engine delivers stays the plain-spelled member it has always delivered.
+                const bool escaped = key_token.find('\\') != std::string_view::npos;
+                std::string decoded;
+                if (escaped && !decode_key(key_token, decoded)) { return false; }
+                const bool name_key = escaped ? decoded == "name" : key_token == "\"name\"";
+                const bool args_key = !name_key && (escaped ? decoded == "args" : key_token == "\"args\"");
+                if (name_key) {
+                    if (!name.empty() || name_seen) ++duplicates;
+                    name_seen = true;
+                    if (!escaped) name = text;
+                }
+                if (args_key) {
+                    if (!args.empty() || args_seen) ++duplicates;
+                    args_seen = true;
+                    if (!escaped) args = text;
+                }
                 ws();
                 if (take(',')) { continue; }
                 if (take('}')) { break; }
@@ -259,6 +278,43 @@ public:
 
 private:
     static constexpr int kMaximumDepth = 256;
+
+    // Decodes an already-validated JSON string token; false when any escape names a code point
+    // outside ASCII, because the envelope keys it is compared against are pure ASCII then.
+    static bool decode_key(std::string_view token, std::string& out) {
+        out.clear();
+        for (std::size_t at = 1; at + 1 < token.size(); ++at) {
+            const char c = token[at];
+            if (c != '\\') { out.push_back(c); continue; }
+            const char e = token[++at];
+            if (e == 'u') {
+                unsigned value = 0;
+                for (int k = 0; k < 4; ++k) {
+                    const char h = token[at + 1 + k];
+                    const char lower = static_cast<char>(h | 0x20);
+                    if ((lower < 'a' || lower > 'f') && (h < '0' || h > '9')) return false;
+                    value = value * 16U + (lower >= 'a' && lower <= 'f' ? static_cast<unsigned>(lower - 'a') + 10U
+                                                                        : static_cast<unsigned>(h - '0'));
+                }
+                at += 4;
+                if (value > 0x7FU) return false;
+                out.push_back(static_cast<char>(value));
+                continue;
+            }
+            switch (e) {
+            case '"': out.push_back('"'); break;
+            case '\\': out.push_back('\\'); break;
+            case '/': out.push_back('/'); break;
+            case 'b': out.push_back('\b'); break;
+            case 'f': out.push_back('\f'); break;
+            case 'n': out.push_back('\n'); break;
+            case 'r': out.push_back('\r'); break;
+            case 't': out.push_back('\t'); break;
+            default: return false;
+            }
+        }
+        return true;
+    }
 
     bool take(char c) {
         if (i_ < s_.size() && s_[i_] == c) {
@@ -338,6 +394,21 @@ private:
     std::string_view s_;
     std::size_t i_ = 0;
 };
+
+// Whether a published call's argument object carries a top-level member the tool declaration's
+// schema does not name. A schema without a root `properties` names no members, so any argument is
+// undeclared — the same reading the Qwen frontend's contract applies, which the review gate aborts on.
+bool has_undeclared_property(std::string_view arguments_json, std::string_view schema_json) {
+    const nlohmann::json arguments = nlohmann::json::parse(arguments_json, nullptr, false);
+    if (!arguments.is_object()) { return false; }
+    const nlohmann::json schema = nlohmann::json::parse(schema_json, nullptr, false);
+    if (!schema.is_object() || !schema.contains("properties") || !schema["properties"].is_object()) {
+        return !arguments.empty();
+    }
+    const auto& properties = schema["properties"];
+    return std::any_of(arguments.items().begin(), arguments.items().end(),
+                       [&](const auto& member) { return !properties.contains(member.key()); });
+}
 
 // The JSON types a property of `schema` (the tool's parameter schema, JSON text) declares: its "type" (a name or an
 // array of names), else the types of its enum / const values; empty when it declares none.
@@ -496,14 +567,15 @@ public:
         std::string body = std::move(state.call_body);
         state.call_body.clear();
         std::string_view name_token, args;
+        int envelope_duplicates = 0;
         const bool utf8 = [&] {
             try {
                 (void)text::unicode_internal::utf8_codepoints(body, "tool call");
                 return true;
             } catch (const std::exception&) { return false; }
         }();
-        if (!utf8 || !CallJson(body).members(name_token, args) || args.empty() || args.front() != '{' ||
-            name_token.empty()) {
+        if (!utf8 || !CallJson(body).members(name_token, args, envelope_duplicates) || args.empty() ||
+            args.front() != '{' || name_token.empty()) {
             fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted);
             return;
         }
@@ -526,6 +598,13 @@ public:
         if (declared != s.tools->tools.end() && omits_required(args, declared->required)) {
             ++state.diagnostics.required_arguments_missing;
         }
+        // The same shape the Qwen frontend counts as a schema mismatch (a member the declaration
+        // does not name): the review contract aborts on an undeclared contract parameter for every
+        // family, so the free-output route reports it here instead of letting a verdict stand on it.
+        if (declared != s.tools->tools.end() && has_undeclared_property(args, declared->parameters)) {
+            ++state.diagnostics.schema_mismatch_arguments;
+        }
+        state.diagnostics.duplicate_envelope_fields += static_cast<std::uint32_t>(envelope_duplicates);
         state.calls.push_back(GeneratedToolCall{.name = std::move(tool), .arguments_json = std::string(args)});
         ++state.diagnostics.structured_call_count;
     }

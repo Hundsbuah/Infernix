@@ -30,7 +30,8 @@ public:
 // Build the ordinary ordered DOM in one pass, retaining locations whose numeric spelling
 // would change value. Consumers apply the precision contract only to active schemas. Throws
 // JsonNestingError past kMaxJsonNesting levels.
-ParsedJsonNumbers parse_json_numbers(std::string_view source);
+// Guarded messages and tool arguments require unique keys at every object depth.
+ParsedJsonNumbers parse_json_numbers(std::string_view source, bool unique_keys = false);
 
 // The deepest array / object nesting of JSON text, outside its strings, without parsing it: the bound for a JSON
 // document carried inside a string (a tool call's `arguments`), which the body's parse never sees nested.

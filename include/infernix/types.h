@@ -1360,6 +1360,14 @@ struct ToolCallParseDiagnostics {
     bool tolerant_recovered = false;
     // Tolerant tool-call mode took the structured calls from a turn that ended inside its thinking.
     bool recovered_from_reasoning = false;
+    // Published parameter values the parser reconstructed heuristically: control bytes escaped into a
+    // JSON string, or an unescaped inner quote escaped by the word-character rule. The value the tool
+    // receives is the repaired one, so a reviewer must know the model never wrote it.
+    std::uint32_t heuristic_value_repairs = 0;
+    // Call envelopes that repeated a meaning-bearing framing field (a second `name` or `args`), which
+    // the parser resolves by keeping the last one. The published call is not the unambiguous text the
+    // model wrote, so a reviewer must know the choice was the parser's.
+    std::uint32_t duplicate_envelope_fields = 0;
 
     [[nodiscard]] friend constexpr bool
     operator==(const ToolCallParseDiagnostics&, const ToolCallParseDiagnostics&) noexcept = default;

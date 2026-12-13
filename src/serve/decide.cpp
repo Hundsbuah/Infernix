@@ -423,6 +423,27 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
     return messages;
 }
 
+GenerationRequest make_decision_readout(std::vector<ChatTurn> messages, std::span<const DecideLabel> labels) {
+    GenerationRequest generation;
+    generation.messages        = std::move(messages);
+    generation.enable_thinking = false;
+    // The decision is read, and a primitive generated, where the answer starts: on a model that writes its own reply
+    // header (Inkling 2) the prompt ends with it.
+    generation.open_answer = true;
+    // Queued first, on a decision lane when one is reserved (--decision-lanes).
+    generation.decision = true;
+    // Greedy and penalty-free: penalties would push a repeated digit away from the answer.
+    generation.sampling.temperature       = 0.0;
+    generation.sampling.presence_penalty  = 0.0;
+    generation.sampling.frequency_penalty = 0.0;
+    // Only the declared tokens may end the run; the checkpoint's EOS is never among them.
+    generation.ignore_eos = true;
+    generation.max_tokens = 1;
+    generation.readout_tokens.reserve(labels.size());
+    for (const auto& label : labels) generation.readout_tokens.push_back(label.token);
+    return generation;
+}
+
 RequestJson decide_answer(const DecideQuestion& question, std::span<const float> logprobs) {
     if (logprobs.size() != question.options.size()) {
         throw std::logic_error("decide readout does not match the question's options");

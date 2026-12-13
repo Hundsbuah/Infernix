@@ -15,6 +15,7 @@ add_library(infernix_serve STATIC
   anthropic_messages_request.cpp
   anthropic_messages_response.cpp
   anthropic_messages_http.cpp
+  anthropic_safeguards.cpp
   anthropic_tool_search.cpp
   citations.cpp
   documents.cpp

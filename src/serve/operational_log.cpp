@@ -655,6 +655,21 @@ void OperationalLog::http_failure(std::string_view endpoint, const RequestFailur
     write({.severity = failure_severity(failure.classification), .message = out.str()});
 }
 
+void OperationalLog::safeguard_verdict(std::string_view request_id, std::string_view tool_use_id,
+                                       std::string_view tool, std::string_view gate,
+                                       std::string_view outcome) const {
+    std::ostringstream out;
+    out << "safeguard " << gate << " " << outcome << " | tool " << product::format_pretty_text(tool)
+        << " | call " << product::format_pretty_text(tool_use_id);
+    if (!request_id.empty()) { out << " | request " << product::format_pretty_text(request_id); }
+    write({.severity = outcome == "flagged" ? OperationalSeverity::Warning : OperationalSeverity::Info,
+           .message = out.str()});
+}
+
+void OperationalLog::safeguard_unavailable(std::string_view reason) const {
+    write({.severity = OperationalSeverity::Warning, .message = "safeguards | " + std::string(reason)});
+}
+
 void OperationalLog::engine_capacity(const GenerationService& service) const {
     const infernix::MemorySummary memory            = service.memory_summary();
     const infernix::EngineOptions& engine           = service.engine_options();
@@ -680,6 +695,13 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     if (engine.decision_lanes != 0) {
         logger_->info("lanes | {} general + {} decision-only (--decision-lanes)",
                       engine.max_concurrency - engine.decision_lanes, engine.decision_lanes);
+    } else if (!service.options().causal_scoring) {
+        // Claude Code's safeguard review cannot run without one; say it at startup instead of every
+        // guarded request discovering it. The request itself still succeeds, without a verdict: the
+        // server runs no check of its own, and what the client does next is its version's decision.
+        // Offline CausalScoring serves no Messages route, so it gets no warning about one.
+        logger_->warn("lanes | no --decision-lanes: Claude Code safeguard review reports unsupported "
+                      "and runs no local check here; add --decision-lanes 1 to review with this model");
     }
     if (cache.enabled && cache.host_growth_capacity_bytes) {
         logger_->info("prefix cache | on | {} in RAM, up to {} as RAM frees",

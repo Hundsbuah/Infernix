@@ -188,6 +188,12 @@ infernix_add_test(infernix_http_server_tool_rounds_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_server_tool_rounds.cpp"
   LIBRARIES infernix_serve infernix_product_logging)
 
+# Native Messages safety review through the production HTTP/SSE routes, with a CPU-only scripted backend.
+infernix_add_test(infernix_http_anthropic_safeguards_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_anthropic_safeguards.cpp"
+  LIBRARIES infernix_serve infernix_product_logging infernix_launcher)
+set_tests_properties(infernix_http_anthropic_safeguards_test PROPERTIES TIMEOUT 90)
+
 # --claude-code-usage-compat on a streamed Messages answer, over loopback HTTP through the real route:
 # the option reaches the streaming encoder, and only message_start's input_tokens differs from the
 # same server with the flag off.

@@ -43,7 +43,8 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   options Claude Code, Codex, Qwen Code, Zed and GitHub Copilot send; recovery of broken tool calls and
   deferred tools for large MCP catalogues; constrained output (JSON Schema, GBNF, regex, choice);
   [`/v1/decide`](docs/serving.md) for decisions from token probabilities, queued ahead of generating
-  requests; images and PDFs; and runtime [LoRA adapters](docs/lora.md), such as Harness Hub's for Pi,
+  requests; a local [safety review](docs/serving.md#claude-code-auto-mode-safety-review) of Claude
+  Code's auto-mode `safeguards` on the Messages route; images and PDFs; and runtime [LoRA adapters](docs/lora.md), such as Harness Hub's for Pi,
   OpenCode and Hermes on the Qwen3.8-27B.
 - **Dynamic ablation (uncensoring).** Removes refusals only in the conversations that meet them, on Inkling 2 Mini and
   Qwen4-35B-A3B, with a ready sidecar in each model's repository. Every conversation starts on the stock model; a small

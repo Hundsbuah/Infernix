@@ -53,6 +53,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--expert-tail-skip"},
     ServeOptionArity{"--max-concurrency"},
     ServeOptionArity{"--decision-lanes"},
+    ServeOptionArity{"--safeguard-allow-probability"},
     ServeOptionArity{"--prefill-groups"},
     ServeOptionArity{"--max-pending-requests"},
     ServeOptionArity{"--pending-timeout-ms"},
@@ -328,10 +329,15 @@ std::string serve_usage_text(const char* argv0) {
            "                             whose experts stay in VRAM, e.g. the 27Bs), so one\n"
            "                             request may fill the KV cache\n"
            "  --max-concurrency N        max concurrent sequences, 1-8 (default 1)\n"
-           "  --decision-lanes N         N more lanes that only /v1/decide questions take, so a\n"
-           "                             decision never waits for a generating request; each\n"
+           "  --decision-lanes N         N extra lanes for /v1/decide and Messages safeguards;\n"
+           "                             enables native Claude Code review with N >= 1. Each\n"
            "                             costs Device memory like any lane (logged at startup);\n"
            "                             --max-concurrency plus N is at most 8 (default 0)\n"
+           "  --safeguard-allow-probability P\n"
+           "                             a Messages safeguard review clears a proposed action\n"
+           "                             when either readout reaches P full-vocabulary on its\n"
+           "                             allow side, 0.5-0.99 (default 0.90); deterministic\n"
+           "                             vetoes are unaffected\n"
            "  --prefill-groups on|off    on (default): prompts admitted together prefill their\n"
            "                             last units in one call where the model admits it, so\n"
            "                             the set finishes sooner and the last one's first token\n"
@@ -1016,6 +1022,11 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         if (arg == "--decision-lanes") {
             options.decision_lanes = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--decision-lanes"), "decision-lanes"));
+            continue;
+        }
+        if (arg == "--safeguard-allow-probability") {
+            options.safeguard_allow_probability = parse_float_in(require_value("--safeguard-allow-probability"),
+                                                                  "safeguard-allow-probability", 0.5F, 0.99F);
             continue;
         }
         if (arg == "--loop-adapter") {

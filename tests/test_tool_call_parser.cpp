@@ -490,6 +490,10 @@ int test_control_bytes_inside_declared_json_strings() {
     };
     const auto whole = parse(text, 64, contract);
     failures += check(whole.is_tool_call_response && whole.tool_calls.size() == 1, "the call was not parsed");
+    // The repair counts are the serving gate's input: a rewritten value must be visible there,
+    // whatever the decoded argument looks like after a correct repair.
+    failures += check(whole.diagnostics.heuristic_value_repairs == 2,
+                      "the two repaired control-byte strings did not show in diagnostics");
     if (whole.tool_calls.size() == 1) { expect(whole.tool_calls.front().arguments_json, "whole"); }
     for (std::size_t width = 1; width <= 7; ++width) {
         fi::ToolCallOutputDecoder decoder(output_contract_for("edit_file", Json{{"path", Json{{"type", "string"}}},
@@ -500,6 +504,8 @@ int test_control_bytes_inside_declared_json_strings() {
         for (std::size_t at = 0; at < text.size(); at += width) { (void)feed(decoder, text, at, width); }
         const auto terminal = decoder.finish();
         failures += check(terminal.tool_calls.size() == 1, "a streamed chunking lost the call");
+        failures += check(terminal.diagnostics.heuristic_value_repairs == 2,
+                          "a streamed repair missed its diagnostics");
         if (terminal.tool_calls.size() == 1) {
             expect(terminal.tool_calls.front().arguments_json, "streamed at width " + std::to_string(width));
         }
@@ -2977,6 +2983,7 @@ int test_inner_quote_repair() {
         const Turn turn = turn_on(route, declarations, text);
         failures += check(turn.consistent && turn.arguments() == std::vector<Json>{expected} &&
                               turn.diagnostics.schema_mismatch_arguments == 2 &&
+                              turn.diagnostics.heuristic_value_repairs == 3 &&
                               turn.calls.size() == 1 &&
                               turn.calls[0].arguments_json.find("\"valid\":" + valid) != std::string::npos,
                           "an unescaped inner quote was not repaired as specified" + route_name(route));

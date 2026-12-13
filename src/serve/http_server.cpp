@@ -773,6 +773,16 @@ void HttpServer::attach(GenerationBackend& service) {
     });
     decide_labels_                      = build_decide_alphabet(
         [&service](std::string_view text) { return service.tokenize_text(text); });
+    // A lane is configured but this artifact cannot answer the review: every guarded request will
+    // answer `unsupported` with no operator signal at all unless it is named here.
+    if (options_.decision_lanes != 0 && !options_.causal_scoring &&
+        !(decide_labels_.size() >= 2 && decide_labels_[0].text == "A" && decide_labels_[1].text == "B" &&
+          decide_labels_[0].token >= 0 && decide_labels_[1].token >= 0 &&
+          decide_labels_[0].token != decide_labels_[1].token)) {
+        operational_log_.safeguard_unavailable(
+            "no single-token A/B alphabet in the loaded model: Claude Code safeguard review reports "
+            "unsupported despite --decision-lanes; the review cannot run with this artifact");
+    }
     service_                            = &service;
     metrics_.configure(public_model_id_, service.engine_options(), memory, baseline);
     request_jsonl_.write_server_start(options_, service.engine_options(),

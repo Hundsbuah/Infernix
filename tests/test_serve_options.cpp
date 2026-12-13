@@ -136,6 +136,20 @@ int main() {
     failures += check(missing_yarn_rejected, "missing serving YaRN factor accepted");
     failures += check(serve_usage_text("infernix-serve").find("--rope-yarn-factor") != std::string::npos,
                       "serving help omits YaRN");
+    for (const auto* cutoff : {"0.5", "0.9", "0.99"}) {
+        const auto guarded = parse({"infernix-serve", "model.ninfer", "--safeguard-allow-probability", cutoff});
+        failures += check(guarded.safeguard_allow_probability == std::stof(cutoff),
+                          "valid safeguard cutoff rejected");
+    }
+    for (const auto* cutoff : {"0", "0.49", "1", "1.01", "-1", "nan", "inf", "-inf", "1e999", "1e-400", "2x", ""}) {
+        bool rejected = false;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--safeguard-allow-probability", cutoff});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "invalid safeguard cutoff accepted");
+    }
+    failures += check(serve_usage_text("infernix-serve").find("--safeguard-allow-probability") != std::string::npos,
+                      "serving help omits the safeguard cutoff");
     // The help lists exactly the options the parser accepts, each with its arity: the launcher and tools/ablate read
     // a server's command line through its --help.
     {

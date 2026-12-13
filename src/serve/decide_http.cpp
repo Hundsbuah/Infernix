@@ -30,31 +30,12 @@ RequestJson error_answer(const std::string& code, const std::string& message) {
 GenerationRequest question_request(const DecideRequest& request, const DecideQuestion& question,
                                    std::span<const DecideLabel> labels,
                                    const std::optional<DecideSchedule>& schedule) {
-    GenerationRequest generation;
-    generation.messages        = decide_messages(request, question, labels);
-    generation.enable_thinking = false;
-    // The decision is read, and a primitive generated, where the answer starts: on a model that writes its own reply
-    // header (Inkling 2) the prompt ends with it.
-    generation.open_answer = true;
-    // Queued first, on a decision lane when one is reserved (--decision-lanes).
-    generation.decision = true;
-    // Greedy and penalty-free: penalties would push a repeated digit away from the answer.
-    generation.sampling.temperature       = 0.0;
-    generation.sampling.presence_penalty  = 0.0;
-    generation.sampling.frequency_penalty = 0.0;
-    // Only the declared tokens may end the run; the checkpoint's EOS is never among them.
-    generation.ignore_eos = true;
+    auto generation = make_decision_readout(decide_messages(request, question, labels),
+                                            labels.first(schedule ? 0 : question.options.size()));
     if (schedule) {
         generation.token_constraint = schedule->constraint;
         generation.max_tokens = static_cast<int>(schedule->constraint.steps.size());
         if (schedule->terminator >= 0) { generation.stop_token_ids = {schedule->terminator}; }
-        return generation;
-    }
-    // A readout is taken before the one staged token is chosen.
-    generation.max_tokens = 1;
-    generation.readout_tokens.reserve(question.options.size());
-    for (std::size_t i = 0; i < question.options.size(); ++i) {
-        generation.readout_tokens.push_back(labels[i].token);
     }
     return generation;
 }

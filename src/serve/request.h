@@ -318,7 +318,7 @@ struct GenerationRequest {
     // Tokens that end generation once committed and that the output leaves out: Chat Completions'
     // stop_token_ids, or /v1/decide's scalar closing brace.
     std::vector<infernix::TokenId> stop_token_ids;
-    // A /v1/decide question: scheduled as a decision (ExecutionOptions::decision, --decision-lanes).
+    // A /v1/decide question or internal Messages safeguard (ExecutionOptions::decision, --decision-lanes).
     bool decision = false;
 
     [[nodiscard]] bool uses_tools() const noexcept {

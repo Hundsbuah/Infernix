@@ -68,6 +68,9 @@ enum class ParameterNormalization : std::uint8_t {
 struct NormalizedParameter {
     ParameterNormalization disposition = ParameterNormalization::Emitted;
     std::string json_value;
+    // The value only exists because the parser guessed how to repair it (escaped control bytes or an
+    // unescaped inner quote). The published call carries the repaired text, never the model's own.
+    bool heuristic_repair = false;
 };
 
 constexpr bool is_format_whitespace(char byte) {
@@ -455,11 +458,15 @@ std::size_t json_nesting(std::string_view value) noexcept { return text::json_te
 
 // Strict JSON first; an array or object refused only for control bytes inside its strings is read
 // with them escaped.
-std::optional<std::string> parse_json_value(std::string_view value, JsonValueKind& kind) {
+std::optional<std::string> parse_json_value(std::string_view value, JsonValueKind& kind,
+                                            bool* repaired = nullptr) {
     if (classify_json_value(value, kind)) { return std::string(value); }
     if (value.empty() || (value.front() != '[' && value.front() != '{')) { return std::nullopt; }
     auto escaped = escape_string_controls(value);
-    if (escaped && classify_json_value(*escaped, kind)) { return escaped; }
+    if (escaped && classify_json_value(*escaped, kind)) {
+        if (repaired != nullptr) { *repaired = true; }
+        return escaped;
+    }
     return std::nullopt;
 }
 
@@ -508,13 +515,15 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
     if (value.empty()) { return {.disposition = ParameterNormalization::Omitted}; }
 
     JsonValueKind kind;
-    if (auto json = parse_json_value(value, kind)) {
+    bool controls_repaired = false;
+    if (auto json = parse_json_value(value, kind, &controls_repaired)) {
         if (json_nesting(*json) > kMaxArgumentNesting) {
             return {.disposition = ParameterNormalization::SchemaMismatch, .json_value = encode_json_string(framed)};
         }
         return {.disposition = admits_value(types, kind) ? ParameterNormalization::Emitted
                                                          : ParameterNormalization::SchemaMismatch,
-                .json_value  = std::move(*json)};
+                .json_value      = std::move(*json),
+                .heuristic_repair = controls_repaired};
     }
 
     // An array or object the type admits, refused only for quotes inside its strings (ZD-43).
@@ -523,7 +532,7 @@ NormalizedParameter normalize_declared_parameter(std::string_view encoded_value,
             if (auto json = parse_json_value(*repaired, kind);
                 json && (kind == JsonValueKind::Object || kind == JsonValueKind::Array) && admits_value(types, kind) &&
                 json_nesting(*json) <= kMaxArgumentNesting) {
-                return {.json_value = std::move(*json)};
+                return {.json_value = std::move(*json), .heuristic_repair = true};
             }
         }
     }
@@ -545,15 +554,18 @@ NormalizedParameter normalize_parameter(std::string_view encoded_value,
 
     const std::string_view value = trim_format_whitespace(encoded_value);
     // JSON nested past kMaxArgumentNesting stays text: a JSON string, never a tree too deep to serialize.
-    const auto json_or_text = [&](std::string json) -> NormalizedParameter {
+    const auto json_or_text = [&](std::string json, bool repaired = false) -> NormalizedParameter {
         if (json_nesting(json) > kMaxArgumentNesting) {
             return {.disposition = ParameterNormalization::SchemaMismatch, .json_value = encode_json_string(value)};
         }
-        return {.json_value = std::move(json)};
+        return {.json_value = std::move(json), .heuristic_repair = repaired};
     };
     if (Json::accept(value.begin(), value.end())) { return json_or_text(std::string(value)); }
     JsonValueKind kind;
-    if (auto json = parse_json_value(value, kind)) { return json_or_text(std::move(*json)); }
+    bool controls_repaired = false;
+    if (auto json = parse_json_value(value, kind, &controls_repaired)) {
+        return json_or_text(std::move(*json), controls_repaired);
+    }
     return {.json_value = encode_json_string(value)};
 }
 
@@ -1301,6 +1313,7 @@ public:
             (tool_ != nullptr && parameter == nullptr)) {
             ++mismatched_;
         }
+        if (normalized.heuristic_repair) { ++value_repairs_; }
         return pair_prefix(name) + normalized.json_value;
     }
 
@@ -1309,14 +1322,16 @@ public:
         diagnostics.empty_arguments_omitted += omitted_;
         diagnostics.schema_mismatch_arguments += mismatched_;
         diagnostics.arguments_unwrapped += unwrapped_ ? 1U : 0U;
+        diagnostics.heuristic_value_repairs += value_repairs_;
     }
 
 private:
     const Contract::Tool* tool_;
     bool first_               = true;
-    std::uint32_t omitted_    = 0;
-    std::uint32_t mismatched_ = 0;
-    bool unwrapped_           = false;
+    std::uint32_t omitted_      = 0;
+    std::uint32_t mismatched_   = 0;
+    std::uint32_t value_repairs_ = 0;
+    bool unwrapped_             = false;
 };
 
 GeneratedToolCall normalize_raw_tool_call(const RawToolCall& raw, const Contract& contract,
