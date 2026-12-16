@@ -4,6 +4,7 @@
 #include "serve/http_transport.h"
 #include "serve/openai_chat.h"
 #include "serve/openai_common.h"
+#include "serve/request_validation.h"
 
 #include <atomic>
 #include <cstddef>
@@ -33,6 +34,9 @@ void HttpServer::handle_chat_completions(const httplib::Request& req, httplib::R
         request                          = parse_chat_completion_request(body, limits);
         request.generation.ngram_session = resolve_ngram_session(req, body, options_);
         request.model = resolve_openai_model(request.model, public_model_id_, options_.any_model_name);
+        // --deny-remote-media refuses here, before any backend sees the request: the fetch is the
+        // server's egress, and the owner's opt-out ends it at the protocol boundary.
+        reject_remote_media_sources(request.generation, options_.deny_remote_media);
     } catch (const ApiException& exception) {
         write_openai_error(res, exception.error());
         return;

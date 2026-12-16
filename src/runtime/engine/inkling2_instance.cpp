@@ -596,6 +596,10 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         hybrid.tap_min_gap_tokens = hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, options.prefill_chunk));
     } else {
         cache.host_capacity_bytes = 0U;
+        // With the cache off there are no Device snapshot slots, and that is what the published option
+        // has to say: metrics, the operational log and the request log all read the slot count as a
+        // number, because the cache-on branch above always writes one.
+        cache.hybrid.device_snapshot_slots = 0U;
     }
     SpeculativeOptions& spec = options.speculative;
     if (spec.backend_auto) {

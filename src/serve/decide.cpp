@@ -357,6 +357,14 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
         bad_request("questions must be a non-empty object of question id to question",
                     "questions", "no_questions");
     }
+    // Bounded before any question is read: one is a whole prompt over the state, so the count is
+    // what turns a request body into a body's worth of prompts each.
+    if (body.at("questions").size() > kDecideMaximumQuestions) {
+        bad_request("questions holds " + std::to_string(body.at("questions").size()) +
+                        " questions; " + std::to_string(kDecideMaximumQuestions) +
+                        " is the most one request may ask",
+                    "questions", "too_many_questions");
+    }
     for (const auto& [id, item] : body.at("questions").items()) {
         request.questions.push_back(parse_question(id, item, alphabet_size));
     }

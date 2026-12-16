@@ -530,6 +530,17 @@ int test_tools() {
 
     body["tool_choice"] =
         Json{{"type", "allowed_tools"},
+             {"allowed_tools",
+              Json{{"mode", "auto"},
+                   {"tools", Json::array({Json{{"type", "function"}, {"name", "search"}},
+                                          Json{{"type", "function"}, {"name", "weather"}},
+                                          Json{{"type", "function"}, {"name", "search"}}})}}}};
+    failures += check(parse(body).generation.tool_choice.allowed_names ==
+                          std::vector<std::string>{"search", "weather"},
+                      "repeated allowed_tools entries select each tool once, in entry order");
+
+    body["tool_choice"] =
+        Json{{"type", "allowed_tools"},
              {"mode", "auto"},
              {"tools", Json::array({Json{{"type", "function"}, {"name", "weather"}}})}};
     const GenerationRequest direct_allowed = parse(body).generation;

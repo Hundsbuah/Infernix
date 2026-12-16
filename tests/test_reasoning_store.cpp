@@ -8,6 +8,7 @@
 
 #include "serve/reasoning_store.h"
 
+#include <cstdint>
 #include <iostream>
 #include <string>
 #include <vector>
@@ -62,6 +63,21 @@ ChatTurn calls(std::vector<std::string> ids, std::string reasoning = {}) {
 ChatTurn tool_result(std::string id, std::string text) {
     ChatTurn turn = text_turn(ChatRole::Tool, std::move(text));
     turn.tool_call_id = std::move(id);
+    return turn;
+}
+
+// A user turn whose evidence is one image, asked at the given longest side (OpenAI's detail 'low').
+ChatTurn user_image(std::uint32_t long_side) {
+    ChatTurn turn;
+    turn.role = ChatRole::User;
+    ContentPart image;
+    image.kind                = ContentKind::Image;
+    image.type_raw            = "image_url";
+    image.source.kind         = infernix::product::media_acquire::SourceKind::Data;
+    image.source.value        = "data:image/png;base64,AAAA";
+    image.source.media_type   = "image/png";
+    image.image_max_long_side = long_side;
+    turn.content.push_back(std::move(image));
     return turn;
 }
 
@@ -175,6 +191,25 @@ int main() {
             request_of({system_message("be brief"), user("what is 2+2?"), answer("4."), user("and 3+3?")}, tools);
         (void)restore(store, changed);
         check(changed.messages[2].reasoning_content.empty(), "an edited answer takes nothing");
+    }
+    {
+        // A key is the conversation as the prompt renders it: the side an image is scaled to decides
+        // its vision tokens, and `strict` travels inside the tool's own JSON (translate.cpp).
+        ReasoningStore store(16, 1 << 20, true);
+        answer_request(store, {user_image(0)}, "4", "read the picture");
+        GenerationRequest scaled = request_of(
+            {user_image(infernix::serve::kLowDetailLongSide), answer("4"), user("next")});
+        (void)restore(store, scaled);
+        check(scaled.messages[1].reasoning_content.empty(),
+              "the same answer over an image scaled to another side takes nothing");
+
+        answer_request(store, {user("2+2?")}, "8", "counted", {tool("read")});
+        ToolDefinition strict          = tool("read");
+        strict.strict                  = true;
+        GenerationRequest strict_tools = request_of({user("2+2?"), answer("8"), user("next")}, {strict});
+        (void)restore(store, strict_tools);
+        check(strict_tools.messages[1].reasoning_content.empty(),
+              "the same answer over a strict tool declaration takes nothing");
     }
     {
         // A conversation's later answers: earlier reasoning and call ids are not part of a key, so they

@@ -4,6 +4,7 @@
 #include "serve/anthropic_safeguards.h"
 #include "serve/http_stream_driver.h"
 #include "serve/http_transport.h"
+#include "serve/request_validation.h"
 #include "serve/server_tools.h"
 
 #include <algorithm>
@@ -214,6 +215,9 @@ void HttpServer::handle_messages(const httplib::Request& req, httplib::Response&
         auto body = parse_json_body(req, guard_beta);
         AnthropicMessagesRequest parsed = parse_anthropic_messages_request(body, limits);
         parsed.generation.ngram_session = resolve_ngram_session(req, body, options_);
+        // --deny-remote-media refuses here, before any backend sees the request: the fetch is the
+        // server's egress, and the owner's opt-out ends it at the protocol boundary.
+        reject_remote_media_sources(parsed.generation, options_.deny_remote_media);
         auto safeguard = AnthropicSafeguard::take(
             body, guard_beta, decide_labels_, options_.decision_lanes,
             std::chrono::milliseconds(options_.pending_timeout_ms), options_.safeguard_allow_probability,

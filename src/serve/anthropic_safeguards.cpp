@@ -578,8 +578,12 @@ std::optional<AnthropicSafeguard> AnthropicSafeguard::take(Json& body, bool pair
         const auto entries = rules->find(kind);
         if (entries == rules->end() || !entries->is_array()) reject(400, "invalid safeguard permission rule list");
         if (std::string_view(kind) == "allow") {
-            for (const auto& rule : *entries)
+            // Parsed in request order and stopped at the cap, so a rule the client wrote earlier is
+            // never displaced by a later one; the rest are absent, as an unreadable rule is.
+            for (const auto& rule : *entries) {
+                if (allow_rules.size() == kMaximumAllowRules) { break; }
                 if (auto parsed = allow_rule(rule)) allow_rules.push_back(std::move(*parsed));
+            }
             continue;
         }
         for (const auto& rule : *entries) restricted_tools.insert(veto_target(rule));

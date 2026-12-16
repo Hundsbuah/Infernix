@@ -284,7 +284,12 @@ std::vector<CitationId> CitationRegistry::ids_for(const CitationLocation& locati
                 }
             }
         }
-        add_range(pages.front(), pages.back());
+        // No run of them spells the cited text (or the citation carried none): the location then stands for its
+        // pages whole. Every chunk the filter above selected, and only those - listed rather than ranged from the
+        // first to the last, so no chunk the cited pages do not hold can join through the gap between them.
+        for (const std::size_t chunk : pages) {
+            ids.push_back(CitationId{.source = source_position, .chunk = static_cast<std::uint32_t>(chunk)});
+        }
         return ids;
     }
     const DocumentSource::Format format =

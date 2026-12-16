@@ -36,9 +36,9 @@ constexpr int kKeepAliveProbeCount                 = 3;
 constexpr unsigned int kTcpUserTimeoutMilliseconds = 15000;
 
 template <class T>
-void set_socket_option(socket_t socket, int level, int option, const T& value) noexcept {
-    (void)::setsockopt(socket, level, option, reinterpret_cast<const char*>(&value),
-                       static_cast<int>(sizeof(value)));
+bool set_socket_option(socket_t socket, int level, int option, const T& value) noexcept {
+    return ::setsockopt(socket, level, option, reinterpret_cast<const char*>(&value),
+                        static_cast<int>(sizeof(value))) == 0;
 }
 #endif
 
@@ -145,7 +145,11 @@ NgramSessionHints resolve_ngram_session(const httplib::Request& request, const R
     if (const auto metadata = body.find("metadata");
         metadata != body.end() && metadata->is_object()) {
         const auto user = field(*metadata, "user_id");
-        if (!user.empty() && user.size() <= 4096) {
+        // Bounded like every other request document. This one arrives inside a string, so the body's own
+        // parse never saw its depth: nlohmann builds the DOM iteratively but destroys it recursively, so a
+        // few thousand nested arrays in 4 KiB would put that many frames on the worker's stack.
+        if (!user.empty() && user.size() <= 4096 &&
+            text::json_text_nesting(user) <= text::kMaxJsonNesting) {
             const auto parsed = RequestJson::parse(user, nullptr, false);
             if (parsed.is_object()) {
                 const auto session = field(parsed, "session_id");
@@ -235,7 +239,11 @@ bool SseTransport::poll(Clock::time_point now) {
 // default options would allow that (SO_REUSEPORT on Linux; SO_REUSEADDR on Windows, where any socket
 // may then bind an address in use), and the kernel would split or misroute the connections: an old
 // build answering a timed A/B, or every local client reaching another program.
-void configure_http_server_socket(socket_t socket) noexcept {
+// `exclusive_failure`, when given, receives the error of the option that establishes the port
+// invariant. The liveness options are advisory — a kernel that refuses TCP_USER_TIMEOUT or the
+// keepalive probes still serves, and the SSE gate carries its own write timeout — so only the
+// exclusive-address option can quietly cost the owner something, and the bind probe reports it.
+void configure_http_server_socket(socket_t socket, int* exclusive_failure) noexcept {
 #if defined(__linux__)
     const int enabled = 1;
     // SO_REUSEADDR alone binds over the TIME_WAIT remnants of an earlier server's connections,
@@ -255,7 +263,10 @@ void configure_http_server_socket(socket_t socket) noexcept {
     // bounds how long unacknowledged stream writes are retried, so the SSE liveness gate sees a
     // failed write instead of the retransmission window.
     const DWORD enabled = 1;
-    set_socket_option(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, enabled);
+    if (!set_socket_option(socket, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, enabled) &&
+        exclusive_failure != nullptr) {
+        *exclusive_failure = ::WSAGetLastError();
+    }
     set_socket_option(socket, SOL_SOCKET, SO_KEEPALIVE, enabled);
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPIDLE, static_cast<DWORD>(kKeepAliveIdleSeconds));
     set_socket_option(socket, IPPROTO_TCP, TCP_KEEPINTVL,
@@ -280,8 +291,11 @@ int probe_bind_error(const std::string& host, int port) {
     for (const addrinfo* at = found; at != nullptr && error == 0; at = at->ai_next) {
         const socket_t probe = ::socket(at->ai_family, at->ai_socktype, at->ai_protocol);
         if (probe == INVALID_SOCKET) { continue; }
-        configure_http_server_socket(probe);
+        // An exclusive-address option the kernel refuses here will be refused on the real listener, and
+        // the server would then report ready while another program answers its port (Strata #4255).
+        configure_http_server_socket(probe, &error);
         if (::bind(probe, at->ai_addr, static_cast<int>(at->ai_addrlen)) != 0) {
+            // The bind's own reason outranks an option's.
 #if defined(_WIN32)
             error = ::WSAGetLastError();
 #else

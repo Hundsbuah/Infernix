@@ -17,6 +17,13 @@ namespace infernix::serve {
 class GenerationBackend;
 struct GenerationOutcome;
 
+// The request's `rules.allow` list, bounded in count. Every rule it keeps is matched against every
+// subcommand of every gated call, so the list is the one input whose cost the request scales freely
+// with: the body bound bounds the text, never this product. A list past the cap is not a reviewer
+// budget, and rules beyond it are absent exactly as one the parser cannot read is — they grant
+// nothing, and those calls take the model path.
+inline constexpr std::size_t kMaximumAllowRules = 256;
+
 // Per Messages response, owned by its HTTP handler or its streaming provider.
 class AnthropicSafeguard {
 public:

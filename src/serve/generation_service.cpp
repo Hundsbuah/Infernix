@@ -958,9 +958,30 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
         // The scoring Engine's turn, in arrival order (ScoreQueue): a request whose client disconnects, or that is
         // still waiting at its deadline, leaves the queue; one that has started scoring runs to its end.
         ScoreQueue& queue = *score_queue_;
+        std::uint64_t ticket = 0;
+        {
+            std::lock_guard admission(queue.mutex);
+            ticket = queue.next++;
+            queue.waiting.push_back(ticket);
+        }
+        // The ticket's owner from the moment it is queued. The wait loop and the scoring run below
+        // can leave by an exception nothing here catches -- a condition_variable or unique_lock
+        // std::system_error, or the route's `is_cancelled`, which no contract makes noexcept -- and
+        // only a ticket's own thread ever removes it, so one left behind would hold every later
+        // score's turn forever. It is declared before the lock so the lock is released before this
+        // destructor takes it again, and it erases by value so the path that already gave up its
+        // ticket below finds nothing to remove.
+        struct Turn {
+            ScoreQueue& queue;
+            std::uint64_t ticket;
+            ~Turn() {
+                std::lock_guard done(queue.mutex);
+                const auto at = std::find(queue.waiting.begin(), queue.waiting.end(), ticket);
+                if (at != queue.waiting.end()) { queue.waiting.erase(at); }
+                queue.turn.notify_all();
+            }
+        } turn{queue, ticket};
         std::unique_lock lock(queue.mutex);
-        const std::uint64_t ticket = queue.next++;
-        queue.waiting.push_back(ticket);
         while (queue.waiting.front() != ticket) {
             queue.turn.wait_for(lock, std::chrono::milliseconds(10));
             if (queue.waiting.front() == ticket) { break; }
@@ -969,7 +990,8 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
             const bool expired   = Clock::now() >= lifetime->deadline;
             lock.lock();
             if ((cancelled || expired) && queue.waiting.front() != ticket) {
-                queue.waiting.erase(std::find(queue.waiting.begin(), queue.waiting.end(), ticket));
+                // The guard above drops the ticket as this leaves; the ticket is not the front here,
+                // so no later waiter is waiting on it in the meantime.
                 lock.unlock();
                 if (cancelled) {
                     throw ApiException(ApiError{.status  = 499,
@@ -983,14 +1005,6 @@ ScoreOutcome GenerationService::score(const ScoreRequest& request, std::function
             }
         }
         lock.unlock();
-        struct Turn {
-            ScoreQueue& queue;
-            ~Turn() {
-                std::lock_guard done(queue.mutex);
-                queue.waiting.pop_front();
-                queue.turn.notify_all();
-            }
-        } turn{queue};
         try {
             result = engine_->score_tokens(std::move(tokens), outcome.prompt_tokens, score_options);
         } catch (const std::invalid_argument& exception) {

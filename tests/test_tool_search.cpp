@@ -1,12 +1,16 @@
 // Server-side tool search over deferred declarations: the Python-re subset the regex variant
 // accepts (case-insensitive re.search per field, linear-time matching), the constructs it refuses,
 // and BM25 ranking. The expected matches follow Python's re module for the same pattern and text.
+// The text budgets of both sides (pattern, query, declaration fields) and how each refusal is
+// reported are checked here too.
 
 #include "serve/tool_search.h"
 
+#include <cstddef>
 #include <functional>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -17,6 +21,38 @@ int check(bool condition, const std::string& message) {
     if (condition) { return 0; }
     std::cerr << "FAIL: " << message << '\n';
     return 1;
+}
+
+// Strict UTF-8, as the JSON serializer's strict handler reads it: every text this layer hands on has
+// to be valid UTF-8, a search refusal's message included.
+bool valid_utf8(std::string_view text) {
+    for (std::size_t index = 0; index < text.size();) {
+        const unsigned char lead = static_cast<unsigned char>(text[index]);
+        std::size_t length       = 0;
+        unsigned char low = 0x80, high = 0xBF;
+        if (lead < 0x80U) {
+            length = 1;
+        } else if (lead >= 0xC2U && lead <= 0xDFU) {
+            length = 2;
+        } else if (lead >= 0xE0U && lead <= 0xEFU) {
+            length = 3;
+            if (lead == 0xE0U) { low = 0xA0U; } else if (lead == 0xEDU) { high = 0x9FU; }
+        } else if (lead >= 0xF0U && lead <= 0xF4U) {
+            length = 4;
+            if (lead == 0xF0U) { low = 0x90U; } else if (lead == 0xF4U) { high = 0x8FU; }
+        } else {
+            return false;
+        }
+        if (index + length > text.size()) { return false; }
+        for (std::size_t step = 1; step < length; ++step) {
+            const unsigned char byte = static_cast<unsigned char>(text[index + step]);
+            if (byte < low || byte > high) { return false; }
+            low  = 0x80;
+            high = 0xBF;
+        }
+        index += length;
+    }
+    return true;
 }
 
 ToolDefinition tool(std::string name, std::string description, std::string schema) {
@@ -142,6 +178,23 @@ int test_regex_refusals() {
                       "an expansion past the state limit compiled");
     failures += check(!input_error([&] { (void)regex(index, "(?:(?:a{0}){10000}){10000}"); }).empty(),
                       "an empty repetition storm compiled without a bound");
+    failures += check(input_error([&] { (void)regex(index, std::string(201, 'a')); })
+                          .find("201 characters") != std::string::npos,
+                      "the pattern-length refusal no longer names the pattern's length");
+    // The cap counts code points: 150 three-byte characters are 450 bytes and still fit.
+    std::string wide;
+    for (int count = 0; count < 150; ++count) { wide += "\xE2\x82\xAC"; }
+    failures += check(input_error([&] { (void)regex(index, wide); }).empty(),
+                      "a pattern inside the code-point cap was refused for its byte length");
+    // A refused extension group names its code point whole: the message is text the response carries,
+    // and a lone trail byte fails the serializer instead of answering the search.
+    const std::string extension = input_error([&] { (void)regex(index, "(?\xE2\x82\xAC"); });
+    failures += check(extension.find("unknown extension ?\xE2\x82\xAC") != std::string::npos &&
+                          valid_utf8(extension),
+                      "a refused extension group truncated its code point");
+    const std::string sentinel = input_error([&] { (void)regex(index, "(?"); });
+    failures += check(!sentinel.empty() && valid_utf8(sentinel),
+                      "the end-of-pattern sentinel reached the extension-group refusal");
     return failures;
 }
 
@@ -164,6 +217,48 @@ int test_bm25() {
     return failures;
 }
 
+// The declaration side of the budget: what one tool may contribute, what the whole search may
+// contribute, and how text that does not decode is refused.
+int test_declaration_text() {
+    int failures = 0;
+    const std::string at_cap(kToolSearchMaximumFieldBytes, 'x');
+    failures += check(input_error([&] {
+                          const std::vector<ToolDefinition> tools{tool("get_weather", at_cap, "{}")};
+                          const ToolSearchIndex index(tools);
+                          (void)index;
+                      }).empty(),
+                      "a searched field at the byte budget was refused");
+    failures += check(!input_error([&] {
+                          const std::vector<ToolDefinition> tools{
+                              tool("get_weather", at_cap + "x", "{}")};
+                          const ToolSearchIndex index(tools);
+                          (void)index;
+                      }).empty(),
+                      "a searched field over the byte budget was indexed");
+    // Fields at the per-field cap may not add up past what one search indexes.
+    failures += check(!input_error([&] {
+                          std::vector<ToolDefinition> tools;
+                          for (std::size_t count = 0;
+                               count <= kToolSearchMaximumTextBytes / kToolSearchMaximumFieldBytes;
+                               ++count) {
+                              tools.push_back(tool("t" + std::to_string(count), at_cap, "{}"));
+                          }
+                          const ToolSearchIndex index(tools);
+                          (void)index;
+                      }).empty(),
+                      "the searched-text budget was not applied");
+    // Text that does not decode is refused the way a pattern or a query is: a plain
+    // std::invalid_argument from the decoder would leave the search route as a 500.
+    const std::string message = input_error([&] {
+        const std::vector<ToolDefinition> tools{tool("get_weather", "broken \xFF byte", "{}")};
+        const ToolSearchIndex index(tools);
+        (void)index;
+    });
+    failures += check(!message.empty() && message != "wrong exception",
+                      "undecodable declaration text was not refused as tool search input");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -171,6 +266,7 @@ int main() {
     failures += test_regex_matching();
     failures += test_regex_refusals();
     failures += test_bm25();
+    failures += test_declaration_text();
     if (failures != 0) {
         std::cerr << failures << " tool search check(s) failed\n";
         return 1;

@@ -115,6 +115,8 @@ std::string tool_choice_name(const ToolChoice& choice) {
         return "auto";
     case ToolChoiceMode::None:
         return "none";
+    case ToolChoiceMode::Required:
+        return "required";
     }
     return "unknown";
 }
@@ -192,7 +194,7 @@ const char* scheduling_transition_name(infernix::GenerationSchedulingTransition 
     case Transition::Terminal:
         return "terminal";
     }
-    throw std::logic_error("invalid scheduling transition");
+    return "unknown";
 }
 
 Json recovery_route_json(infernix::GenerationRecoveryRoute route) {
@@ -202,7 +204,7 @@ Json recovery_route_json(infernix::GenerationRecoveryRoute route) {
     case infernix::GenerationRecoveryRoute::Replay:
         return "replay";
     }
-    throw std::logic_error("invalid recovery route");
+    return "unknown";
 }
 
 Json sampler_json(const infernix::ResolvedSamplingParameters& sampling) {
@@ -425,7 +427,7 @@ Json admission_json(const infernix::GenerationAdmissionStats& stats) {
         reason = "isolated_capacity";
         break;
     }
-    if (!reason) { throw std::logic_error("invalid admission fallback reason"); }
+    if (!reason) { reason = "unknown"; }
     return Json{{"preferred_reused_tokens", stats.preferred_reused_tokens},
                 {"source_wait_seconds", stats.source_wait_seconds},
                 {"fallback_reason", reason}};
@@ -1199,11 +1201,22 @@ std::string JsonlRequestLog::rotate_locked() {
         const std::string staged = path_ + ".rotating";
         // Shift PATH.(keep-1) .. PATH.1 up by one, overwriting the oldest, then retire the staged file as PATH.1.
         const auto retire_staged = [&](std::error_code& retire_error) {
+            // Every shift has to land before the oldest retained slot is emptied: a failed shift leaves
+            // that file where it stands, and removing PATH.1 afterwards would delete a retained log the
+            // owner asked to keep. A missing successor is not a failure — the rename below replaces it.
             for (std::uint32_t index = rotation_.keep - 1; index >= 1; --index) {
                 std::error_code shift_error;
                 if (!std::filesystem::exists(rotated_path(index), shift_error)) { continue; }
                 std::filesystem::remove(rotated_path(index + 1), shift_error);
+                if (shift_error && shift_error != std::errc::no_such_file_or_directory) {
+                    retire_error = shift_error;
+                    return;
+                }
                 std::filesystem::rename(rotated_path(index), rotated_path(index + 1), shift_error);
+                if (shift_error) {
+                    retire_error = shift_error;
+                    return;
+                }
             }
             std::error_code remove_error;
             std::filesystem::remove(rotated_path(1), remove_error);

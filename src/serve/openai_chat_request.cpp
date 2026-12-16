@@ -2,7 +2,6 @@
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -10,6 +9,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -760,6 +760,11 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
 
     std::vector<std::string> allowed_names;
     allowed_names.reserve(config.at("tools").size());
+    // Both sets hold request-supplied names, so they are indexed: scanning the declarations per entry
+    // would make this quadratic in one body.
+    std::unordered_set<std::string> declared_names;
+    for (const ToolDefinition& tool : output.tools) { declared_names.insert(tool.name); }
+    std::unordered_set<std::string> selected;
     for (std::size_t index = 0; index < config.at("tools").size(); ++index) {
         const std::string prefix = "tool_choice.allowed_tools.tools[" + std::to_string(index) + "]";
         const Json& item         = config.at("tools").at(index);
@@ -774,16 +779,11 @@ void apply_allowed_tools(const Json& config, GenerationRequest& output) {
                 prefix + ".type", "tool_type_not_supported");
         }
         const std::string name = require_function_name(item, prefix + ".name");
-        const bool declared =
-            std::any_of(output.tools.begin(), output.tools.end(),
-                        [&](const ToolDefinition& tool) { return tool.name == name; });
-        if (!declared) {
+        if (!declared_names.contains(name)) {
             bad_request("allowed tool '" + name + "' is not present in tools",
                         prefix + ".name");
         }
-        if (std::find(allowed_names.begin(), allowed_names.end(), name) == allowed_names.end()) {
-            allowed_names.push_back(name);
-        }
+        if (selected.insert(name).second) { allowed_names.push_back(name); }
     }
 
     output.tool_choice.allowed_names = std::move(allowed_names);

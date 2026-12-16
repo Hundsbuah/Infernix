@@ -91,7 +91,9 @@ Json tool_calls_json(const std::vector<ToolCall>& calls, bool include_index) {
 }
 
 Json usage_json(const CompletionUsage& usage) {
-    const int cached_tokens = std::clamp(usage.cached_tokens, 0, usage.prompt_tokens);
+    // std::clamp is undefined when the high bound is below the low one, and prompt_tokens is a value
+    // this encoder must survive whatever it holds.
+    const int cached_tokens = std::clamp(usage.cached_tokens, 0, std::max(0, usage.prompt_tokens));
     return Json{{"prompt_tokens", usage.prompt_tokens},
                 {"prompt_tokens_details", Json{{"cached_tokens", cached_tokens}}},
                 {"completion_tokens", usage.completion_tokens},
@@ -297,8 +299,11 @@ std::string OpenAIChatStream::keep_alive() const {
 
 std::string OpenAIChatStream::tool_call_delta(const infernix::ToolCallDelta& delta) {
     const bool opens = delta.index == calls_.size();
+    // The continuation must name the last open call. The sum is 64-bit: a delta.index at UINT32_MAX
+    // would otherwise wrap to 0, pass as "the last call" and reach calls_.back() on an empty vector.
     if (!started_ || finished_ || (opens && delta.name.empty()) ||
-        (!opens && (delta.index + 1U != calls_.size() || calls_.back().complete || !delta.name.empty()))) {
+        (!opens && (delta.index + 1ULL != calls_.size() || calls_.back().complete ||
+                    !delta.name.empty()))) {
         throw std::logic_error("invalid OpenAI Chat tool-call delta state");
     }
     Json call{{"index", delta.index}};
@@ -357,6 +362,9 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
             events.push_back(chunk(identity_, Json{{"tool_calls", tool_calls_json(calls, true)}},
                                    nullptr, include_usage_, output_timings));
         } else {
+            // The match test above threw unless calls_ holds the outcome's calls (and at most the one call the
+            // turn's end cut after them), so calls_[index] is in range here and carries the id this stream sent
+            // for that outcome call, which is what tool_call_ids() pairs the outcome's calls with.
             for (std::size_t index = 0; index < outcome.tool_calls.size(); ++index) { call_ids_.push_back(calls_[index].id); }
         }
         events.push_back(chunk(identity_, Json::object(), finish_reason(outcome), include_usage_,

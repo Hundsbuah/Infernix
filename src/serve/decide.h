@@ -32,6 +32,11 @@ inline constexpr std::string_view kDecideSystemInstruction =
 // >= 0.996 from 8 to 256 options), not a property of the model.
 inline constexpr std::size_t kDecideMaximumOptions = 256;
 
+// Questions one request may ask. Every question is asked over the whole state, so the count
+// multiplies the prompt work and the prompts held at once; the request-body bound bounds the
+// state and never this product, and no decision batch is submitted in thousands.
+inline constexpr std::size_t kDecideMaximumQuestions = 64;
+
 struct DecideLabel {
     std::string text;
     infernix::TokenId token = 0;

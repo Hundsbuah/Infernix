@@ -91,7 +91,8 @@ public:
 
     // The IDs a history citation names, in chunk order; empty when the request does not hold its source or the
     // location covers none of its chunks. A PDF's page location narrows to the run of chunks on those pages whose
-    // text is the citation's cited_text, the sentences the model cited.
+    // text is the citation's cited_text, the sentences the model cited; when no run is that text (or the citation
+    // carries none), the location names its pages whole: every chunk on those pages, and no chunk off them.
     [[nodiscard]] std::vector<CitationId> ids_for(const CitationLocation& location) const;
 
     // A cite tag's IDs as citations: one per run of consecutive chunks of one source, in the order the tag listed

@@ -185,6 +185,35 @@ void handle_responses_upgrade(const httplib::Request& request, httplib::Response
     write_openai_error(response, error);
 }
 
+// The API key is the only gate in front of every route, so the compare must not reveal how much of a
+// guess matched: std::string/std::string_view operator== compares lengths first and stops at the first
+// differing byte. This runs over the longer of the two and folds the length difference into the same
+// accumulator, so the only timing signal left is the key's length. Both credential forms go through it
+// so they cannot drift apart again.
+bool credential_equal(std::string_view candidate, std::string_view secret) noexcept {
+    unsigned int difference = static_cast<unsigned int>(candidate.size() ^ secret.size());
+    const std::size_t longest = std::max(candidate.size(), secret.size());
+    for (std::size_t index = 0; index < longest; ++index) {
+        const unsigned int guess =
+            index < candidate.size() ? static_cast<unsigned char>(candidate[index]) : 0U;
+        const unsigned int stored =
+            index < secret.size() ? static_cast<unsigned char>(secret[index]) : 0U;
+        difference |= guess ^ stored;
+    }
+    return difference == 0U;
+}
+
+// The answer of every view that reads Engine state while no Engine is attached: /health's 503, in the
+// shape that view's clients already parse.
+void unavailable_service(httplib::Response& res, bool json_body) {
+    res.status = 503;
+    if (json_body) {
+        res.set_content(R"({"status":"unavailable"})", "application/json; charset=utf-8");
+        return;
+    }
+    res.set_content("# infernix server unavailable\n", "text/plain; version=0.0.4; charset=utf-8");
+}
+
 bool matches_bearer_credential(std::string_view authorization, std::string_view api_key) noexcept {
     if (api_key.empty()) { return false; }
     const auto is_whitespace = [](char value) { return value == ' ' || value == '\t'; };
@@ -212,7 +241,7 @@ bool matches_bearer_credential(std::string_view authorization, std::string_view 
     }
     std::size_t end = authorization.size();
     while (end > position && is_whitespace(authorization[end - 1])) { --end; }
-    return authorization.substr(position, end - position) == api_key;
+    return credential_equal(authorization.substr(position, end - position), api_key);
 }
 
 std::string api_route_pattern(std::string_view endpoint) {
@@ -255,7 +284,10 @@ HttpServer::HttpServer(ServeOptions options, std::shared_ptr<spdlog::logger> log
         draw_panel ? std::move(panel) : nullptr, options_.speculative.ngram_draft_tokens != 0 ||
                                                      options_.speculative.ngram_draft_tokens_auto);
     server_.new_task_queue = [this] { return new_http_worker_pool(options_); };
-    server_.set_socket_options(configure_http_server_socket);
+    // Accepted connections inherit the same options; only the bind probe cares whether the exclusive-address
+    // one applied, so the listener path leaves that out-parameter alone.
+    server_.set_socket_options(
+        [](socket_t socket) { configure_http_server_socket(socket, nullptr); });
     // Every accepted connection sends at once (TCP_NODELAY): a stream writes one small event at a time, and with
     // Nagle's rule an event behind one the client has not yet acknowledged waits for the client's delayed ACK (up to
     // ~40 ms on Linux, 200 ms on Windows) on any real network path, a reverse proxy or the launcher's hop.
@@ -546,7 +578,8 @@ void HttpServer::register_routes() {
         // -> x-api-key, ANTHROPIC_AUTH_TOKEN -> Authorization: Bearer) both work.
         const bool bearer_ok =
             matches_bearer_credential(req.get_header_value("Authorization"), options_.api_key);
-        const bool x_api_key_ok = req.get_header_value("x-api-key") == options_.api_key;
+        const bool x_api_key_ok =
+            credential_equal(req.get_header_value("x-api-key"), options_.api_key);
         if (!bearer_ok && !x_api_key_ok) {
             ApiError error;
             error.status  = 401;
@@ -625,6 +658,10 @@ void HttpServer::register_routes() {
         const MetricsFormat format =
             select_metrics_format(req.get_param_value("format"), req.get_header_value("Accept"));
         res.set_header("Cache-Control", "no-store");
+        if (service_ == nullptr) {
+            unavailable_service(res, format == MetricsFormat::Json);
+            return;
+        }
         if (format == MetricsFormat::Invalid) {
             res.status = 400;
             res.set_content(
@@ -642,6 +679,10 @@ void HttpServer::register_routes() {
     // The Engine's view of each request it holds: phase, lane, service turn, recovery, progress.
     server_.Get("/monitor", [this](const httplib::Request&, httplib::Response& res) {
         res.set_header("Cache-Control", "no-store");
+        if (service_ == nullptr) {
+            unavailable_service(res, true);
+            return;
+        }
         res.set_content(render_monitor_json(service_->request_monitor(),
                                             live_requests_.rows(LiveRequests::Clock::now()), unix_time_seconds()),
                         "application/json; charset=utf-8");
@@ -649,6 +690,10 @@ void HttpServer::register_routes() {
     // llama.cpp's slot array, one object per lane (render_slots_json); ?fail_on_no_slot=1 answers 503 when
     // every general lane is held, as llama.cpp's server does.
     server_.Get("/slots", [this](const httplib::Request& req, httplib::Response& res) {
+        if (service_ == nullptr) {
+            unavailable_service(res, true);
+            return;
+        }
         const infernix::EngineOptions& engine = service_->engine_options();
         const SlotsFacts facts{.lanes          = engine.max_concurrency,
                                .decision_lanes = engine.decision_lanes,

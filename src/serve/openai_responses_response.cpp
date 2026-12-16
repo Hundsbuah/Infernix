@@ -981,8 +981,11 @@ std::vector<std::string> OpenAIResponsesEventStream::content_delta(const std::st
 std::vector<std::string> OpenAIResponsesEventStream::tool_call_delta(const infernix::ToolCallDelta& delta) {
     Impl& s          = *impl_;
     const bool opens = delta.index == s.calls.size();
+    // The continuation must name the last open call. The sum is 64-bit: a delta.index at UINT32_MAX
+    // would otherwise wrap to 0, pass as "the last call" and reach s.calls.back() on an empty vector.
     if (!s.started || s.finish_built || (opens && delta.name.empty()) ||
-        (!opens && (delta.index + 1U != s.calls.size() || s.calls.back().complete || !delta.name.empty()))) {
+        (!opens && (delta.index + 1ULL != s.calls.size() || s.calls.back().complete ||
+                    !delta.name.empty()))) {
         throw std::logic_error("invalid Responses tool-call delta state");
     }
     std::vector<std::string> events;

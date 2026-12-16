@@ -1550,6 +1550,21 @@ int test_client_tool_search_and_additional_tools() {
                           added_tools.generation.tools.back().name == "get_customer",
                       "additional_tools did not load its tools at its position");
 
+    Json repeated     = additional;
+    repeated["input"] = Json::array(
+        {Json{{"type", "message"}, {"role", "user"}, {"content", "x"}},
+         Json{{"type", "additional_tools"},
+              {"role", "developer"},
+              {"tools", Json::array({deferred_function("get_customer", "Look up a customer."),
+                                     deferred_function("get_customer", "Another description.")})}}});
+    const OpenAIResponsesResolvedPrompt repeated_tools = resolve_openai_responses_prompt(
+        parse_openai_responses_create_request(repeated, limits()).prompt, store);
+    failures += check(repeated_tools.generation.messages[1].loaded_tools.size() == 1 &&
+                          repeated_tools.generation.messages[1].loaded_tools[0].description ==
+                              "Look up a customer." &&
+                          repeated_tools.generation.tools.size() == 2,
+                      "an additional_tools Item loaded a repeated tool name twice");
+
     Json orphan     = answered;
     orphan["input"] = Json::array({answered["input"][0], answered["input"][2]});
     orphan["input"][1].erase("call_id");

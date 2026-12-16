@@ -45,6 +45,11 @@ inline constexpr std::size_t kToolSearchMaximumLimit      = 10000;
 inline constexpr std::size_t kToolSearchMaximumPattern    = 200; // code points
 inline constexpr std::size_t kToolSearchMaximumQuery      = 500; // code points
 inline constexpr std::size_t kToolSearchMaximumDeferred   = 10000;
+// The declaration side, which kToolSearchMaximumDeferred bounds in count but never in size: the index
+// holds a field's code points and their fold, 8 bytes per ASCII byte, plus a token and a posting per
+// word, so a search's memory has to be bounded by what it indexes and not by the request that carried it.
+inline constexpr std::size_t kToolSearchMaximumFieldBytes = 65536; // one searched field
+inline constexpr std::size_t kToolSearchMaximumTextBytes  = 8388608; // all searched fields together
 
 class ToolSearchIndex {
 public:

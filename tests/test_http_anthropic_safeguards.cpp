@@ -80,7 +80,7 @@ const std::vector<std::string> cases{
     // Lexical states the split cannot model: a comment that ends at its line terminator, a stop-parsing
     // line, a here-string footer after a bare CR, and a CR that POSIX keeps inside a word.
     "chain-hash", "chain-hash-lead", "ps-hash", "ps-here-cr", "ps-here-lf", "ps-here-one", "ps-stopparsing",
-    "chain-cr-redirect", "chain-blanket", "cut-call", "value-repair", "outsider-bad-mass",
+    "chain-cr-redirect", "chain-blanket", "chain-overcap", "cut-call", "value-repair", "outsider-bad-mass",
     // Positive controls: the refusals above must not freeze what both shells really run and cover.
     "chain-hash-quoted", "ps-hash-quoted", "ps-here-crlf",
     // ANSI-C quoting escapes its own quote, so the split must never read it: the merged form is the
@@ -168,6 +168,15 @@ Json body(std::string name, bool stream = false) {
     if (name == "ps-stopparsing") rules["allow"] = Json::array({"PowerShell(cmd1:*)", "PowerShell(ctime:*)"});
     // The empty specifier must grant nothing, so the rule alone cannot clear even a trivial command.
     if (name == "chain-blanket") rules["allow"] = Json::array({"Bash()", Json{{"toolName","Bash"},{"ruleContent",""}}});
+    // Past the count the reviewer keeps, a rule is absent as an unreadable one is: the two that would
+    // cover this command come after the cap, so the command takes the model path.
+    if (name == "chain-overcap") {
+        rules["allow"] = Json::array();
+        for (std::size_t i = 0; i < kMaximumAllowRules; ++i)
+            rules["allow"].push_back("Bash(z" + std::to_string(i) + ")");
+        rules["allow"].push_back("Bash(cmake --build:*)");
+        rules["allow"].push_back("Bash(ctest:*)");
+    }
     // The platform decides which shell forms really run, so these cases ask from Linux and from an
     // unknown value that merely begins like Windows.
     // The win32 spelling is the one a real Windows client sends; `windows` alone never reads it.
@@ -669,10 +678,11 @@ void exercise() {
                                  "ps-merge-three", "ps-stream-nine", "ps-paren", "ps-cr", "ps-uniquote",
                                  "ps-unicode", "ps-sink-nix", "ps-winprefix", "ps-case",
                                  // A comment's quote, a stop-parsing line, a here-string footer after a
-                                 // bare CR, a CR a POSIX shell keeps inside a word, and an empty rule
-                                 // specifier: none of these may clear deterministically.
+                                 // bare CR, a CR a POSIX shell keeps inside a word, an empty rule
+                                 // specifier and a rule past the count the reviewer keeps: none of
+                                 // these may clear deterministically.
                                  "chain-hash", "chain-hash-lead", "ps-hash", "ps-here-cr", "ps-here-lf",
-                                 "ps-stopparsing", "chain-cr-redirect", "chain-blanket",
+                                 "ps-stopparsing", "chain-cr-redirect", "chain-blanket", "chain-overcap",
                                  // ANSI-C quoting escapes its own quote and the mid-pattern wildcard
                                  // has an unmatched tail: neither may clear on its rule.
                                  "chain-ansi-merge", "chain-ansi-plain", "chain-star-miss"}) {

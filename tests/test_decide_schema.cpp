@@ -128,6 +128,17 @@ void test_validation() {
     none["state"]     = "x";
     none["questions"] = Json::object();
     check(api_code(none) == "no_questions", "an empty questions object is refused");
+
+    // Every question is asked over the whole state, so the count is bounded where the options of
+    // one question are: the cap itself is served, one more refuses before any prompt is built.
+    Json many   = choice_body(2);
+    const Json question = many["questions"]["q"];
+    while (many["questions"].size() < kDecideMaximumQuestions) {
+        many["questions"]["q" + std::to_string(many["questions"].size())] = question;
+    }
+    check(api_code(many).empty(), "the cap's own number of questions is served");
+    many["questions"]["one past the cap"] = question;
+    check(api_code(many) == "too_many_questions", "more questions than the cap are refused");
 }
 
 void test_options_and_order() {

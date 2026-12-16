@@ -280,6 +280,49 @@ int main() {
                           "a --cors preflight must allow a page's other headers by \"*\" and name Authorization");
     }
 
+    // --deny-remote-media: an input part that names an HTTP(S) source is refused at the door with the
+    // in-band code, before any media work; with the flag off the same body reaches the backend.
+    {
+        struct NoFetchBackend : infernix::serve::test::LoopbackBackend {
+            using LoopbackBackend::LoopbackBackend;
+            infernix::serve::GenerationOutcome run(infernix::serve::PreparedRequest&, const infernix::serve::StreamSink*,
+                                                   std::function<bool()>) override {
+                throw std::logic_error("a denied remote-media request ran a generation");
+            }
+        } denied_backend("deny-model");
+        struct AllowedBackend : infernix::serve::test::LoopbackBackend {
+            using LoopbackBackend::LoopbackBackend;
+            infernix::serve::GenerationOutcome run(infernix::serve::PreparedRequest&, const infernix::serve::StreamSink*,
+                                                   std::function<bool()>) override {
+                infernix::serve::GenerationOutcome outcome;
+                outcome.text              = "ok";
+                outcome.completion_tokens = 1;
+                outcome.finish_reason     = infernix::FinishReason::StopToken;
+                return outcome;
+            }
+        } allowed_backend("deny-model");
+        const infernix::serve::test::LoopbackServer denied(
+            denied_backend, std::chrono::seconds(30),
+            [](infernix::serve::ServeOptions& serve) { serve.deny_remote_media = true; });
+        const infernix::serve::test::LoopbackServer allowed(allowed_backend, std::chrono::seconds(30));
+        const std::string body = R"({"model":"deny-model","messages":[{"role":"user","content":[)"
+                                 R"({"type":"image_url","image_url":{"url":"http://example.test/a.png"}}]}]})";
+        {
+            httplib::Client client("127.0.0.1", denied.port());
+            const auto answer = client.Post("/v1/chat/completions", body, "application/json");
+            failures += check(answer && answer->status == 400 &&
+                                  Json::parse(answer->body).at("error").at("code") ==
+                                      "remote_media_not_supported",
+                              "--deny-remote-media must refuse a request-named image URL in band");
+        }
+        {
+            httplib::Client client("127.0.0.1", allowed.port());
+            const auto answer = client.Post("/v1/chat/completions", body, "application/json");
+            failures += check(answer && answer->status == 200,
+                              "without --deny-remote-media the same body must reach the backend");
+        }
+    }
+
     if (failures == 0) { std::cout << "http routes tests passed\n"; }
     return failures == 0 ? 0 : 1;
 }

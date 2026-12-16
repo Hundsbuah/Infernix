@@ -5,6 +5,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -118,6 +119,40 @@ int test_oversized_record() {
     return failures;
 }
 
+// What one stored record's envelope costs the byte budget, with `item` as its only Item.
+std::size_t envelope_bytes(const nlohmann::json& item) {
+    OpenAIResponsesStore store(4, 16ULL << 20);
+    StoredOpenAIResponse value;
+    value.id       = "resp_one";
+    value.response = nlohmann::json{{"id", value.id}, {"object", "response"}};
+    value.input_items.push_back(item);
+    store.put(std::move(value));
+    return store.bytes();
+}
+
+nlohmann::json nested(std::size_t depth) {
+    nlohmann::json value = 1;
+    for (std::size_t level = 0; level < depth; ++level) {
+        nlohmann::json wrapper{{"a", std::move(value)}};
+        value = std::move(wrapper);
+    }
+    return value;
+}
+
+// The byte budget counts what a stored json retains, not what it serializes to: the same wire text
+// wrapped in objects holds a tree node and a key per level (the tool_search_output Items are that
+// shape), so --response-store-max-mib cannot be exceeded by the tree's factor over the text.
+int test_retained_bytes() {
+    const nlohmann::json tree = nested(400);
+    const std::size_t wire    = tree.dump().size();
+    const nlohmann::json text(std::string(wire - 2, 'x')); // one value, the same wire text
+    int failures              = 0;
+    failures += check(envelope_bytes(text) > wire, "a stored Item is charged its wire text");
+    failures += check(envelope_bytes(tree) - envelope_bytes(text) > 2 * wire,
+                      "wire text nested in objects is charged its tree nodes");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -126,6 +161,7 @@ int main() {
     failures += test_lru_and_delete();
     failures += test_deep_chain_release();
     failures += test_oversized_record();
+    failures += test_retained_bytes();
     if (failures == 0) { std::cout << "ok\n"; }
     return failures == 0 ? 0 : 1;
 }

@@ -1901,7 +1901,9 @@ approval for all tools. A call naming a tool the request never defines — a nam
 reminder mentions — is flagged without a model check; a tool declared with `defer_loading` keeps its
 definition and stays scoreable.
 A shell command clears deterministically, without any readout, when its every part is already covered
-by the request's own `allow` rules: the command splits on `&&`, `||`, `|`, `|&`, `;`, `&` and newlines
+by the request's own `allow` rules. The reviewer keeps the first 256 `allow` rules the request carries,
+in request order: a rule past them grants nothing, as one it cannot read does, so such a command takes
+the model path. The command splits on `&&`, `||`, `|`, `|&`, `;`, `&` and newlines
 outside quotes, and each part must match a same-tool rule in the client's own pattern syntax (exact
 command, or a `:*`/trailing ` *` prefix). The split refuses to judge — and the call then takes the
 model path — a part containing a command substitution, a `$'…'` ANSI-C string (it escapes its own
@@ -2115,7 +2117,10 @@ cache keeps serving the conversation, and the first prompt carries none of the d
   first, then other matches, each in declaration order. The BM25 search (k1 1.2, b 0.75) ranks
   tools by word tokens split at non-alphanumerics and lower-to-upper case changes, lowercased, with a
   final plural `s` removed from words over three characters; name words count twice; queries are
-  at most 500 characters. Results are capped by `limit` (1 to 10,000, default 5).
+  at most 500 characters. Results are capped by `limit` (1 to 10,000, default 5). What one search
+  indexes is bounded too: 65,536 bytes per searchable field and 8,388,608 bytes over all searchable
+  fields of the deferred declarations. A catalog over either bound answers the search as a failure
+  (`tool_search_tool_result_error`, `invalid_tool_input`) instead of indexing it.
 - **Server-side searches continue the response.** When the model calls a search tool Infernix
   executes (Anthropic's search tools, a hosted Responses `tool_search`), the response does not end:
   Infernix appends the call and its result to the conversation and runs another generation, as a
@@ -2315,7 +2320,9 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   however plausible the winner looks. `confidence` is not calibrated beyond what ignis measured on
   its authored set (every answer above 0.9 correct).
 - **Validation is all-or-nothing** before any prefill: a malformed question, more than 256 options
-  (the width ignis measured without decay) or more than the tokenizer can label, an empty
+  (the width ignis measured without decay) or more than the tokenizer can label, more than 64 questions
+  in one request (`too_many_questions`: every question is asked over the whole state, so the count
+  multiplies the prompt work), an empty
   instruction, an unknown question field, `digits` on a readout or `criteria` on a generated type,
   digits out of range, or a type not listed here (`question_type_unsupported`; ignis's
   attention-read `locate` and head-based `point`/`box` are not served) refuses the whole request with
@@ -2453,6 +2460,11 @@ curl http://127.0.0.1:8080/v1/models \
 ```
 
 `--cors` adds permissive browser CORS headers. It is disabled by default.
+`--deny-remote-media` is the owner's egress opt-out: an input part that names an HTTP(S) source
+(`file_url`, `image_url`, `video_url`, `input_image`/`input_video`, an Anthropic `source.type:"url"`)
+is refused with 400 `<param>` / `remote_media_not_supported` before any media work; only inline
+`data:` sources are accepted. It is disabled by default, so a server keeps fetching the URLs its
+requests name.
 
 ## Server options
 
@@ -2582,6 +2594,7 @@ The table lists executable defaults. The startup example selects a long-context 
 | `--tool-parameter-names open\|declared` | on the constrained tool route, `declared` lets a call to a non-strict tool that declares parameters name only those (each once, in any order), and a value keeps a quoted `<parameter=NAME>` line its call cannot take as its text (see the constrained route). Inkling 2's constrained tool route has no such policy (its calls are JSON objects), and it refuses `declared` | `open` |
 | `--restore-reasoning` | give a Chat Completions assistant message sent back without reasoning the reasoning this server generated for it: a tool-call message by its call ids, an answer by its text and the conversation before it. Changes the prompt the model sees from the history the client sent (see Chat Completions) | off |
 | `--cors` | permissive browser CORS headers | off |
+| `--deny-remote-media` | refuse request-named HTTP(S) media sources: the server never fetches a URL a client names; only inline `data:` sources are accepted (400 `remote_media_not_supported`) | off |
 | `--usage-chunk-choice` | give the streamed usage chunk a zero-delta choice, for strict client parsers that reject the OpenAI-conformant empty `choices` array | off |
 | `--claude-code-usage-compat` | Anthropic streaming only: report a provisional `0` as `message_start`'s `input_tokens` (its cache-read split stays exact, terminal usage unchanged), so a Claude Code version that keeps the start value when the terminal `message_delta` corrects it to `0` cannot count the prompt twice (see [Anthropic Messages](#anthropic-messages)) | off |
 | `--temperature F` | process-level temperature override | unset |

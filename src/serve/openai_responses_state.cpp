@@ -181,11 +181,14 @@ resolve_openai_responses_prompt(const OpenAIResponsesPromptRequest& request,
     // A tool that a tool_search_output or additional_tools Item loaded stays callable in later
     // turns: it is declared for parsing and constraints without a place in the tool list.
     std::vector<ToolDefinition>& tools = resolved.generation.tools;
+    // The names already declared, indexed: a body can load many tools and declare many more, and a
+    // rescan of the list per loaded tool costs their product. Appending also registers the name, so a
+    // name loaded twice is added once, exactly as the rescan did.
+    std::unordered_set<std::string> declared_names;
+    for (const ToolDefinition& tool : tools) { declared_names.insert(tool.name); }
     for (const ChatTurn& turn : resolved.generation.messages) {
         for (const ToolDefinition& loaded : turn.loaded_tools) {
-            if (std::none_of(tools.begin(), tools.end(), [&](const ToolDefinition& tool) {
-                    return tool.name == loaded.name;
-                })) {
+            if (declared_names.insert(loaded.name).second) {
                 ToolDefinition declaration = loaded;
                 declaration.deferred       = true;
                 declaration.cache_boundary_after.reset();

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace infernix::serve {
@@ -110,13 +111,43 @@ void parse_json_output_format(const RequestJson& format, GenerationRequest& requ
 }
 
 void validate_declared_tool_choice(const GenerationRequest& request) {
-    if (request.tool_choice.allowed_names)
-        for (const auto& name : *request.tool_choice.allowed_names)
-            if (std::none_of(request.tools.begin(), request.tools.end(),
-                             [&](const auto& tool) { return tool.name == name; }))
+    if (request.tool_choice.allowed_names) {
+        // Both routes call this with an attacker-sized allowed_tools array and an attacker-sized tool
+        // list, so the declarations are indexed once instead of rescanned per name.
+        std::unordered_set<std::string> declared;
+        declared.reserve(request.tools.size());
+        for (const auto& tool : request.tools) { declared.insert(tool.name); }
+        for (const auto& name : *request.tool_choice.allowed_names) {
+            if (!declared.contains(name)) {
                 bad_request("tool choice refers to undeclared tool: " + name, "tool_choice");
+            }
+        }
+    }
     if (request.tool_choice.mode == ToolChoiceMode::Required && !request.uses_tools())
         bad_request("required tool choice has no callable tools", "tool_choice");
+}
+
+void reject_remote_media_sources(const GenerationRequest& request, bool deny) {
+    if (!deny) { return; }
+    const auto refuse = [](const std::string& param) {
+        bad_request("remote media is disabled on this server: " + param +
+                        " names an HTTP(S) source the server would fetch; send an inline data: source",
+                    param, "remote_media_not_supported");
+    };
+    for (const ChatTurn& turn : request.messages) {
+        for (const ContentPart& part : turn.content) {
+            if (part.kind == ContentKind::Document) {
+                if (part.document &&
+                    part.document->pdf.kind == infernix::product::media_acquire::SourceKind::Url) {
+                    refuse(part.type_raw.empty() ? "document" : part.type_raw);
+                }
+                continue;
+            }
+            if (part.source.kind == infernix::product::media_acquire::SourceKind::Url) {
+                refuse(part.type_raw.empty() ? "content" : part.type_raw);
+            }
+        }
+    }
 }
 
 void parse_structured_outputs(const RequestJson& body, GenerationRequest& request) {

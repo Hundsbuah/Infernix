@@ -89,11 +89,16 @@ std::vector<std::uint8_t> decode_base64(std::string_view text) {
     return out;
 }
 
+// The addresses a request-supplied URL must never reach: 0.0.0.0/8, 10/8, 127/8, 169.254/16 (link-local),
+// 172.16/12, 192.168/16, 100.64/10 (RFC 6598 CGNAT, carrier-internal), 198.18/15 (RFC 2544 benchmarking)
+// and all multicast/reserved from 224/4. Each term is that block's own prefix length: the 100.64 term was
+// written as a /22, which left the other fifteen megabytes of CGNAT space reachable.
 bool private_ipv4(std::uint32_t address) {
     const std::uint32_t a = ntohl(address);
     return (a >> 24U) == 0 || (a >> 24U) == 10 || (a >> 24U) == 127 || (a >> 16U) == 0xa9fe ||
-           (a >> 20U) == 0xac1 || (a >> 16U) == 0xc0a8 || (a >> 22U) == 0x0191 ||
-           (a >> 17U) == 0x6309 || (a >> 24U) >= 224;
+           (a >> 20U) == 0xac1 || (a >> 16U) == 0xc0a8 ||
+           ((a >> 22U) >= 0x191U && (a >> 22U) <= 0x19fU) || (a >> 17U) == 0x6309 ||
+           (a >> 24U) >= 224;
 }
 
 bool private_address(const sockaddr* address) {

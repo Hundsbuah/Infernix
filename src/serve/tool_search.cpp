@@ -1,6 +1,7 @@
 #include "serve/tool_search.h"
 
 #include "serve/request_json.h"
+#include "serve/request_validation.h"
 #include "text/unicode.h"
 
 #include <algorithm>
@@ -39,18 +40,30 @@ constexpr std::int32_t kMaximumCodePoint  = 0x10ffff;
                                " needs backtracking, which tool search does not run");
 }
 
-std::vector<std::int32_t> code_points(std::string_view text) {
+// The text's code points, with its real length. `maximum` is how many of them the caller can use: the
+// vector stops there, while the count runs to the end, because a refusal over the cap names the text's
+// true length. The code point is decoded in place rather than through unicode::utf8_codepoints, which
+// materialises a value/offset/length span for every code point before this vector is even filled. One
+// code point is at least one byte, so min(text.size(), maximum + 1) is the most the reserve can pay.
+std::pair<std::vector<std::int32_t>, std::size_t> code_points(std::string_view text,
+                                                              std::size_t maximum) {
     std::vector<std::int32_t> result;
-    result.reserve(text.size());
-    for (const unicode::CodepointSpan span : unicode::utf8_codepoints(text, "tool search text")) {
-        result.push_back(span.value);
+    result.reserve(std::min(text.size(), maximum + 1U));
+    std::size_t count = 0;
+    for (std::size_t offset = 0; offset < text.size(); ++count) {
+        const unicode::CodepointSpan span =
+            unicode::utf8_codepoint_at(text, offset, "tool search text");
+        if (count <= maximum) { result.push_back(span.value); }
+        offset += span.length;
     }
-    return result;
+    return {std::move(result), count};
 }
 
 Field make_field(std::string_view text) {
     Field field;
-    field.text = code_points(text);
+    // searched_fields refuses a longer field, and a code point is at least one byte, so this cap is
+    // never reached by a field that got here: it bounds the reserve, not the field.
+    field.text = code_points(text, kToolSearchMaximumFieldBytes).first;
     field.folded.reserve(field.text.size());
     for (const std::int32_t value : field.text) {
         field.folded.push_back(unicode::simple_lowercase(value));
@@ -496,8 +509,13 @@ private:
                 unsupported_pattern("conditional group", start);
             } else if (flag_letter(kind) || kind == '-') {
                 parse_scoped_flags(start);
+            } else if (kind == -1) {
+                // The end-of-pattern sentinel, not a code point: the message names no character.
+                invalid_pattern("unknown extension ?", start + 1U);
             } else {
-                invalid_pattern("unknown extension ?" + std::string(1, static_cast<char>(kind)),
+                // The whole code point, never its low byte: the message travels into a JSON string the
+                // serializer writes with its strict handler, which refuses a lone trail byte.
+                invalid_pattern("unknown extension ?" + unicode::codepoint_to_utf8(kind),
                                 start + 1U);
             }
         }
@@ -1034,21 +1052,45 @@ std::vector<std::string> tokenize(std::string_view text) {
     return tokens;
 }
 
+// Charge one searched field against its own cap and against the search's running total, as it is taken
+// and before anything decodes it: the text is the client's, the index costs several times its length,
+// and kToolSearchMaximumDeferred bounds the number of fields but never the size of one.
+void charge_field(const ToolDefinition& tool, std::size_t& indexed, std::string_view field) {
+    if (field.size() > kToolSearchMaximumFieldBytes) {
+        throw ToolSearchInputError("deferred tool '" + ascii_preview(tool.name) +
+                                   "' has a searched field of " + std::to_string(field.size()) +
+                                   " bytes, more than " +
+                                   std::to_string(kToolSearchMaximumFieldBytes));
+    }
+    if (indexed + field.size() > kToolSearchMaximumTextBytes) {
+        throw ToolSearchInputError("the deferred tools declare more than " +
+                                   std::to_string(kToolSearchMaximumTextBytes) +
+                                   " bytes of searchable text");
+    }
+    indexed += field.size();
+}
+
 // The searched fields of one declaration: its name, description, and the names and descriptions
-// of its input schema's top-level properties.
-std::vector<std::string> searched_fields(const ToolDefinition& tool) {
-    std::vector<std::string> fields{tool.name};
-    if (!tool.description.empty()) { fields.push_back(tool.description); }
+// of its input schema's top-level properties. `indexed` carries the bytes the search has taken so
+// far, so an over-long field is refused here rather than after make_field decoded it.
+std::vector<std::string> searched_fields(const ToolDefinition& tool, std::size_t& indexed) {
+    std::vector<std::string> fields;
+    const auto add = [&](std::string field) {
+        charge_field(tool, indexed, field);
+        fields.push_back(std::move(field));
+    };
+    add(tool.name);
+    if (!tool.description.empty()) { add(tool.description); }
     const RequestJson schema = RequestJson::parse(tool.input_schema_json, nullptr, false);
     if (!schema.is_object() || !schema.contains("properties") ||
         !schema.at("properties").is_object()) {
         return fields;
     }
     for (const auto& [name, property] : schema.at("properties").items()) {
-        fields.push_back(name);
+        add(name);
         if (property.is_object() && property.contains("description") &&
             property.at("description").is_string()) {
-            fields.push_back(property.at("description").get<std::string>());
+            add(property.at("description").get<std::string>());
         }
     }
     return fields;
@@ -1059,19 +1101,28 @@ std::vector<std::string> searched_fields(const ToolDefinition& tool) {
 ToolSearchIndex::ToolSearchIndex(std::span<const ToolDefinition> tools) {
     documents_.reserve(tools.size());
     double total_length = 0.0;
+    std::size_t indexed = 0;
     for (std::size_t index = 0; index < tools.size(); ++index) {
         Document document;
         std::unordered_map<std::uint32_t, std::uint32_t> counts;
-        const std::vector<std::string> fields = searched_fields(tools[index]);
+        const std::vector<std::string> fields = searched_fields(tools[index], indexed);
         for (std::size_t field = 0; field < fields.size(); ++field) {
-            document.fields.push_back(make_field(fields[field]));
-            const std::uint32_t weight = field == 0 ? 2U : 1U;
-            for (const std::string& token : tokenize(fields[field])) {
-                const auto [position, inserted] =
-                    term_ids_.emplace(token, static_cast<std::uint32_t>(term_ids_.size()));
-                if (inserted) { postings_.emplace_back(); }
-                counts[position->second] += weight;
-                document.length += weight;
+            try {
+                document.fields.push_back(make_field(fields[field]));
+                const std::uint32_t weight = field == 0 ? 2U : 1U;
+                for (const std::string& token : tokenize(fields[field])) {
+                    const auto [position, inserted] =
+                        term_ids_.emplace(token, static_cast<std::uint32_t>(term_ids_.size()));
+                    if (inserted) { postings_.emplace_back(); }
+                    counts[position->second] += weight;
+                    document.length += weight;
+                }
+            } catch (const std::invalid_argument& error) {
+                // A declaration whose text does not decode is refused the way a pattern or a query is
+                // (regex and bm25 below): ToolSearchInputError is what the search route answers in band,
+                // and the plain std::invalid_argument the UTF-8 reader throws would leave execute()
+                // and reach the HTTP exception handler as a 500.
+                throw ToolSearchInputError(error.what());
             }
         }
         for (const auto& [term, count] : counts) {
@@ -1086,12 +1137,15 @@ ToolSearchIndex::ToolSearchIndex(std::span<const ToolDefinition> tools) {
 
 std::vector<std::size_t> ToolSearchIndex::regex(std::string_view pattern, std::size_t limit) const {
     std::vector<std::int32_t> points;
+    std::size_t characters = 0;
     try {
-        points = code_points(pattern);
+        auto [decoded, total] = code_points(pattern, kToolSearchMaximumPattern);
+        points                = std::move(decoded);
+        characters            = total;
     } catch (const std::invalid_argument& error) { throw ToolSearchInputError(error.what()); }
-    if (points.size() > kToolSearchMaximumPattern) {
+    if (characters > kToolSearchMaximumPattern) {
         throw ToolSearchInputError("Invalid regular expression pattern: the pattern has " +
-                                   std::to_string(points.size()) + " characters, more than " +
+                                   std::to_string(characters) + " characters, more than " +
                                    std::to_string(kToolSearchMaximumPattern));
     }
     PatternParser parser(std::move(points));
@@ -1123,7 +1177,7 @@ std::vector<std::size_t> ToolSearchIndex::regex(std::string_view pattern, std::s
 std::vector<std::size_t> ToolSearchIndex::bm25(std::string_view query, std::size_t limit) const {
     std::vector<std::string> terms;
     try {
-        if (code_points(query).size() > kToolSearchMaximumQuery) {
+        if (code_points(query, kToolSearchMaximumQuery).second > kToolSearchMaximumQuery) {
             throw ToolSearchInputError("the query has more than " +
                                        std::to_string(kToolSearchMaximumQuery) + " characters");
         }

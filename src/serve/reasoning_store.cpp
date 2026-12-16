@@ -89,6 +89,9 @@ void ConversationDigest::absorb(const ToolDefinition& tool) {
     absorb(static_cast<std::uint64_t>(tool.input_examples_json.has_value()));
     if (tool.input_examples_json) { absorb(*tool.input_examples_json); }
     absorb(static_cast<std::uint64_t>(tool.deferred));
+    // `strict` travels to the chat template inside the tool's own JSON (translate.cpp's
+    // render_tool_definition), so a strict declaration is not the tool the prompt listed.
+    absorb(static_cast<std::uint64_t>(tool.strict));
 }
 
 void ConversationDigest::add_tools(std::span<const ToolDefinition> tools) {
@@ -129,6 +132,9 @@ void ConversationDigest::add(const ChatTurn& turn) {
         absorb(part.source.media_type);
         absorb(std::string_view(reinterpret_cast<const char*>(part.source.bytes.data()), part.source.bytes.size()));
         absorb(static_cast<std::uint64_t>(part.image_resize_policy));
+        // The longest side the Vision frontend scales the image to: it decides how many prompt tokens
+        // the media is, so OpenAI's detail 'low' is not the conversation that rendered the full image.
+        absorb(static_cast<std::uint64_t>(part.image_max_long_side));
     }
     absorb(static_cast<std::uint64_t>(turn.tool_calls.size()));
     for (const ToolCall& call : turn.tool_calls) {

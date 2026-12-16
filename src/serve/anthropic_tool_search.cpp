@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -25,12 +27,25 @@ ContentPart text_content(std::string text) {
     return part;
 }
 
-const ToolDefinition& referenced_tool(const GenerationRequest& request, const std::string& name) {
+using DeclaredTools = std::unordered_map<std::string, const ToolDefinition*>;
+
+// The request's declarations by name, taken once for a whole reference list: a history can carry many
+// references and the request many tools, and a linear scan per reference costs their product.
+DeclaredTools tools_by_name(const GenerationRequest& request) {
+    DeclaredTools by_name;
     for (const ToolDefinition& tool : request.tools) {
-        if (tool.name == name) { return tool; }
+        by_name.emplace(tool.name, &tool); // a repeat keeps the first, which is what the scan returned
     }
-    bad_request("Tool reference '" + name + "' not found in available tools", "messages",
-                "tool_reference_not_found");
+    return by_name;
+}
+
+const ToolDefinition& referenced_tool(const DeclaredTools& by_name, const std::string& name) {
+    const auto found = by_name.find(name);
+    if (found == by_name.end()) {
+        bad_request("Tool reference '" + name + "' not found in available tools", "messages",
+                    "tool_reference_not_found");
+    }
+    return *found->second;
 }
 
 std::string require_member_string(const Json& object, const char* key, const char* block) {
@@ -82,15 +97,19 @@ ChatTurn lower_anthropic_tool_search_result(const RequestJson& content, std::str
             bad_request("tool_search_tool_search_result must contain a tool_references array",
                         "messages");
         }
-        for (const Json& reference : content.at("tool_references")) {
+        const Json& references = content.at("tool_references");
+        // An empty result has nothing to look up, and the table costs a copy of every tool name.
+        const DeclaredTools by_name =
+            references.empty() ? DeclaredTools{} : tools_by_name(request);
+        std::unordered_set<std::string> loaded;
+        for (const Json& reference : references) {
             if (!reference.is_object() ||
                 (reference.contains("type") && reference.at("type") != "tool_reference")) {
                 bad_request("tool_references entries must be tool_reference blocks", "messages");
             }
             const std::string name = require_member_string(reference, "tool_name", "tool_reference");
-            const ToolDefinition& tool = referenced_tool(request, name);
-            if (std::none_of(turn.loaded_tools.begin(), turn.loaded_tools.end(),
-                             [&](const ToolDefinition& loaded) { return loaded.name == name; })) {
+            const ToolDefinition& tool = referenced_tool(by_name, name);
+            if (loaded.insert(name).second) {
                 ToolDefinition copy = tool;
                 copy.cache_boundary_after.reset();
                 turn.loaded_tools.push_back(std::move(copy));

@@ -26,7 +26,16 @@ using Json        = nlohmann::json;
 using OrderedJson = nlohmann::ordered_json;
 
 std::string random_identifier(const char* prefix) {
-    static thread_local std::mt19937_64 random{std::random_device{}()};
+    // Seed the whole generator, not one word of it: a single random_device() value is 32 bits, so every
+    // id this mints would follow from ~2^32 states, and the ids are a documented anti-decoy control
+    // (a call id a client echoes back is trusted as the server's own).
+    static thread_local std::mt19937_64 random = [] {
+        std::array<std::uint32_t, 16> entropy{};
+        std::random_device device;
+        for (std::uint32_t& value : entropy) { value = device(); }
+        std::seed_seq seeds(entropy.begin(), entropy.end());
+        return std::mt19937_64{seeds};
+    }();
     std::uniform_int_distribution<std::uint64_t> distribution;
     std::array<char, 32> buffer{};
     std::snprintf(buffer.data(), buffer.size(), "%016llx",
@@ -701,8 +710,11 @@ std::vector<std::string> AnthropicMessagesStream::close_generation(const Generat
 
 std::vector<std::string> AnthropicMessagesStream::tool_call_delta(const infernix::ToolCallDelta& delta) {
     const bool opens = delta.index == calls_.size();
+    // The continuation must name the last open call. The sum is 64-bit: a delta.index at UINT32_MAX
+    // would otherwise wrap to 0, pass as "the last call" and reach calls_.back() on an empty vector.
     if (!started_ || finished_ || (opens && delta.name.empty()) ||
-        (!opens && (delta.index + 1U != calls_.size() || calls_.back().complete || !delta.name.empty()))) {
+        (!opens && (delta.index + 1ULL != calls_.size() || calls_.back().complete ||
+                    !delta.name.empty()))) {
         throw std::logic_error("invalid Anthropic tool-call delta state");
     }
     std::vector<std::string> events;

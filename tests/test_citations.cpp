@@ -742,6 +742,43 @@ int test_pdf() {
                               .cited_text   = citation["cited_text"].get<std::string>()};
     failures += check(cited.citations->ids_for(location) == std::vector<CitationId>{CitationId{0, 1}, CitationId{0, 2}},
                       "a page citation did not map back to the sentences it cited");
+    // A page location whose text matches no run (or which carries none) names its pages whole: for every page range,
+    // exactly the chunks the filter selects and never a chunk off the range. This PDF's second page carries no
+    // sentence, so a range can span a page with no chunk of its own.
+    const DocumentResolution gapped =
+        resolve_documents(pdf_request({make_pdf({"Alpha. One.", "", "Gamma."})}, true), pdf_options(0, 0));
+    const std::vector<CitationChunk>& chunks = gapped.citations->sources().at(0).chunks;
+    std::string every_chunk;
+    for (const CitationChunk& chunk : chunks) { every_chunk += chunk.text; }
+    for (const bool without_text : {true, false}) {
+        const std::string cited_text = without_text ? std::string() : "a run no page holds";
+        for (std::uint64_t start = 1; start <= 4; ++start) {
+            for (std::uint64_t end = start; end <= 4; ++end) {
+                std::vector<CitationId> expected;
+                for (std::size_t chunk = 0; chunk < chunks.size(); ++chunk) {
+                    if (chunks[chunk].page >= start && chunks[chunk].page < end) {
+                        expected.push_back(CitationId{.source = 0, .chunk = static_cast<std::uint32_t>(chunk)});
+                    }
+                }
+                const std::vector<CitationId> ids = gapped.citations->ids_for(
+                    CitationLocation{.kind = CitationLocation::Kind::Page, .source_index = 0, .start = start,
+                                     .end = end, .cited_text = cited_text});
+                failures += check(ids == expected,
+                                  "pages " + std::to_string(start) + "-" + std::to_string(end) +
+                                      " without a cited run gave " + std::to_string(ids.size()) +
+                                      " chunks, expected " + std::to_string(expected.size()));
+            }
+        }
+    }
+    const std::vector<CitationId> all_pages = gapped.citations->ids_for(
+        CitationLocation{.kind = CitationLocation::Kind::Page, .source_index = 0, .start = 1, .end = 4});
+    const std::vector<ResolvedCitation> runs = gapped.citations->resolve(all_pages);
+    std::string cited_pages;
+    for (const ResolvedCitation& run : runs) { cited_pages += run.cited_text(); }
+    failures += check(runs.size() == 1 && cited_pages == every_chunk,
+                      "a location over every page reproduced " + std::to_string(cited_pages.size()) +
+                          " bytes over " + std::to_string(runs.size()) + " runs of the document's " +
+                          std::to_string(every_chunk.size()));
     return failures;
 }
 

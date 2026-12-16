@@ -36,8 +36,9 @@ struct AnswerKey {
 };
 
 // A conversation's running digest as the template renders it, reasoning left out: the tool definitions
-// (name, description, schema, examples, whether deferred), then each message's role, content (text, and each
-// media item's source), tool calls (name and arguments) and loaded tools. Tool-call ids are left out too:
+// (name, description, schema, examples, whether deferred, and whether strict — strictness rides in the
+// tool's own JSON), then each message's role, content (text, and each media item's source, resize policy
+// and longest side), tool calls (name and arguments) and loaded tools. Tool-call ids are left out too:
 // the template does not render them.
 class ConversationDigest {
 public:
@@ -85,7 +86,9 @@ public:
     ReasoningStore(std::size_t max_responses, std::size_t max_bytes, bool restore);
 
     // One tool-calling response's reasoning under each of its tool-call ids (nothing without either, or
-    // without `restore`).
+    // without `restore`). Those ids are the whole key: they are the ids this server minted for that
+    // response, and this server has one owner, so whoever sends them back is the conversation that
+    // produced them. An answer has no id and is therefore keyed by its conversation instead.
     void remember_tool_calls(std::span<const std::string> call_ids, const std::string& reasoning);
     // One answer's reasoning under its key: `conversation` is the digest of the request it answered
     // (nothing without reasoning).

@@ -148,6 +148,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--restore-reasoning", false},
     ServeOptionArity{"--any-model-name", false},
     ServeOptionArity{"--cors", false},
+    ServeOptionArity{"--deny-remote-media", false},
     ServeOptionArity{"--usage-chunk-choice", false},
     ServeOptionArity{"--claude-code-usage-compat", false},
     ServeOptionArity{"--temperature"},
@@ -879,6 +880,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --log-file PATH            also append plain timestamped log records to PATH\n"
            "                             beside the console (each written as it is logged)\n"
            "  --cors                     send permissive CORS headers for browser UIs\n"
+           "  --deny-remote-media        reject request-named HTTP(S) media sources: the\n"
+           "                             server never fetches a URL a client names; only\n"
+           "                             inline data: sources are accepted\n"
            "  --usage-chunk-choice       give the streamed usage chunk a zero-delta choice so\n"
            "                             strict parsers that reject choices:[] accept it\n"
            "  --claude-code-usage-compat\n"
@@ -1061,6 +1065,10 @@ ServeOptions parse_serve_options(int argc, char** argv) {
             const std::string mode = require_value("--prefill-groups");
             if (mode != "on" && mode != "off") { throw std::invalid_argument("--prefill-groups must be on or off"); }
             options.prefill_groups = mode == "on";
+            continue;
+        }
+        if (arg == "--deny-remote-media") {
+            options.deny_remote_media = true;
             continue;
         }
         if (arg == "--host") {

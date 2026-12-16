@@ -38,6 +38,13 @@ void parse_structured_outputs(const RequestJson& body, GenerationRequest& reques
 // a route that counts a prompt without generating runs it alone).
 void validate_declared_tool_choice(const GenerationRequest& request);
 
+// --deny-remote-media: refuse a request part that names an HTTP(S) source the server would fetch
+// (image/video `image_url`/`video_url`/`input_image`/`input_video`, `file_url`, an Anthropic
+// `source.type:"url"`), at `param` with code `remote_media_not_supported`. Inline `data:` sources,
+// bytes and local paths stay accepted; the owner's egress opt-out, enforced at each generation
+// route's protocol boundary, before any backend sees the request.
+void reject_remote_media_sources(const GenerationRequest& request, bool deny);
+
 // Chat Completions and Responses: the per-request thinking budget under the names other servers'
 // clients send (thinking_budget_tokens, thinking_token_budget, thinking_budget,
 // reasoning_budget_tokens; at most one value). N > 0 caps model-origin thinking at N tokens as

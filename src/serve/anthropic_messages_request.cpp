@@ -221,6 +221,10 @@ struct AssistantRound {
     ChatTurn turn;
     std::unordered_set<std::string> server_call_ids;
     std::vector<ParsedToolResult> server_results; // in block order
+    // tool_use id -> position in server_results. One history message can carry a generation's whole
+    // search history (N results in one round), and the duplicate test, has_server_result and
+    // take_server_results all resolve by id, so all three stay O(1) per result instead of O(N).
+    std::unordered_map<std::string, std::size_t> server_result_at;
 };
 
 struct ParsedMessage {
@@ -262,6 +266,9 @@ private:
     const GenerationRequest& request_;
     const std::vector<AnthropicToolSearch>& searches_;
     std::deque<std::pair<std::string, State>> states_; // first-touch order; a deque keeps State addresses
+    // name -> index in states_. Every tool_addition, tool_removal and tool_reference block resolves its
+    // tool by name, so the states must not be rescanned per block; a deque's indices survive push_back.
+    std::unordered_map<std::string, std::size_t> position_;
 };
 
 const ToolDefinition* timeline_definition(const ToolTimeline* timeline, const std::string& name) {
@@ -274,6 +281,20 @@ struct LoweringContext {
     const GenerationRequest& request;
     const std::vector<AnthropicToolSearch>& searches;
     ToolTimeline* timeline = nullptr;
+    // Declared tool names -> their `tools` entry. A request can declare and reference many tools, and
+    // every tool_reference block resolves one, so the declarations are indexed once instead of scanned
+    // per block. Safe because lower_tools has filled request.tools before the context is built and only
+    // ToolTimeline::finalize (after parse_messages) appends to it; the entries themselves never move.
+    std::unordered_map<std::string_view, const ToolDefinition*> declared;
+
+    LoweringContext(const GenerationRequest& request_,
+                    const std::vector<AnthropicToolSearch>& searches_, ToolTimeline* timeline_)
+        : request(request_), searches(searches_), timeline(timeline_) {
+        declared.reserve(request.tools.size());
+        for (const ToolDefinition& tool : request.tools) {
+            declared.emplace(std::string_view(tool.name), &tool);
+        }
+    }
 
     [[nodiscard]] bool is_search_tool(std::string_view name) const {
         return std::any_of(searches.begin(), searches.end(),
@@ -283,17 +304,19 @@ struct LoweringContext {
 
 const ToolDefinition& referenced_tool(const LoweringContext& context, const std::string& name) {
     if (const ToolDefinition* current = timeline_definition(context.timeline, name)) { return *current; }
-    for (const ToolDefinition& tool : context.request.tools) {
-        if (tool.name == name) { return tool; }
+    const auto declared = context.declared.find(std::string_view(name));
+    if (declared == context.declared.end()) {
+        bad_request("Tool reference '" + name + "' not found in available tools", "messages",
+                    "tool_reference_not_found");
     }
-    bad_request("Tool reference '" + name + "' not found in available tools", "messages",
-                "tool_reference_not_found");
+    return *declared->second;
 }
 
-// Each tool loads once per result; repeated references keep the first position.
-void load_tool(std::vector<ToolDefinition>& loaded, const ToolDefinition& tool) {
-    if (std::none_of(loaded.begin(), loaded.end(),
-                     [&](const ToolDefinition& item) { return item.name == tool.name; })) {
+// Each tool loads once per result; repeated references keep the first position. `names` is the loaded
+// list's name set, kept by the caller so a result with K references costs K lookups, not K^2/2.
+void load_tool(std::vector<ToolDefinition>& loaded, std::unordered_set<std::string>& names,
+               const ToolDefinition& tool) {
+    if (names.insert(tool.name).second) {
         ToolDefinition copy           = tool;
         copy.cache_boundary_after.reset();
         loaded.push_back(std::move(copy));
@@ -500,6 +523,8 @@ std::vector<ContentPart> parse_tool_result_content(const Json& block,
         bad_request("tool_result content must be a string or array", "messages");
     }
     std::vector<ContentPart> result;
+    std::unordered_set<std::string> loaded_names;
+    for (const ToolDefinition& tool : loaded) { loaded_names.insert(tool.name); }
     for (const Json& part : content) {
         const std::string type = require_block_type(part, "messages");
         if (type == "text") {
@@ -508,7 +533,7 @@ std::vector<ContentPart> parse_tool_result_content(const Json& block,
         } else if (type == "image") {
             result.push_back(parse_image(part));
         } else if (type == "tool_reference") {
-            load_tool(loaded, referenced_tool(context, require_tool_reference_name(part)));
+            load_tool(loaded, loaded_names, referenced_tool(context, require_tool_reference_name(part)));
         } else if (type == "document" || type == "search_result") {
             result.push_back(parse_document_block(part, type));
         } else {
@@ -580,10 +605,7 @@ ParsedToolResult parse_server_tool_search_result(const Json& block, AssistantRou
     std::string tool_use_id =
         require_tool_history_id(block, "tool_use_id", "tool_search_tool_result block");
     if (!round.server_call_ids.contains(tool_use_id) ||
-        std::any_of(round.server_results.begin(), round.server_results.end(),
-                    [&](const ParsedToolResult& result) {
-                        return result.tool_use_id == tool_use_id;
-                    })) {
+        round.server_result_at.contains(tool_use_id)) {
         invalid_tool_history("tool_search_tool_result for '" + tool_use_id +
                              "' must follow its own server_tool_use in the same generation");
     }
@@ -665,7 +687,9 @@ std::vector<AssistantRound> parse_assistant_blocks(const Json& content,
             assistant.tool_calls.push_back(std::move(call));
             // A server call is always followed by its result, so its breakpoint is never final.
         } else if (type == "tool_search_tool_result") {
-            round.server_results.push_back(parse_server_tool_search_result(block, round, context));
+            ParsedToolResult search = parse_server_tool_search_result(block, round, context);
+            round.server_result_at.emplace(search.tool_use_id, round.server_results.size());
+            round.server_results.push_back(std::move(search));
         } else if (is_server_tool_block(type)) {
             bad_request("server tool content blocks require an executor that Infernix does not "
                         "provide",
@@ -972,6 +996,11 @@ void append_rounds(std::vector<AssistantRound>& target, std::vector<AssistantRou
         AssistantRound& open = target.back();
         append_turn(open.turn, std::move(next->turn));
         open.server_call_ids.insert(next->server_call_ids.begin(), next->server_call_ids.end());
+        // The ids come from the index: the vector elements below are moved out of next.
+        const std::size_t base = open.server_results.size();
+        for (const auto& [id, position] : next->server_result_at) {
+            open.server_result_at.emplace(id, base + position);
+        }
         open.server_results.insert(open.server_results.end(),
                                    std::make_move_iterator(next->server_results.begin()),
                                    std::make_move_iterator(next->server_results.end()));
@@ -1007,8 +1036,7 @@ bool is_server_call(const AssistantRound& round, const ToolCall& call) {
 }
 
 bool has_server_result(const AssistantRound& round, const std::string& id) {
-    return std::any_of(round.server_results.begin(), round.server_results.end(),
-                       [&](const ParsedToolResult& result) { return result.tool_use_id == id; });
+    return round.server_result_at.contains(id);
 }
 
 // Every generation but the last ended in searches the server answered within the message; the
@@ -1037,12 +1065,13 @@ std::vector<ParsedToolResult> take_server_results(AssistantRound& round) {
     std::vector<ParsedToolResult> ordered;
     ordered.reserve(round.server_results.size());
     for (const ToolCall& call : round.turn.tool_calls) {
-        const auto found = std::find_if(
-            round.server_results.begin(), round.server_results.end(),
-            [&](const ParsedToolResult& result) { return result.tool_use_id == call.id; });
-        if (found != round.server_results.end()) { ordered.push_back(std::move(*found)); }
+        const auto found = round.server_result_at.find(call.id);
+        if (found != round.server_result_at.end()) {
+            ordered.push_back(std::move(round.server_results[found->second]));
+        }
     }
     round.server_results.clear();
+    round.server_result_at.clear();
     return ordered;
 }
 
@@ -1524,9 +1553,8 @@ bool same_tool_definition(const ToolDefinition& a, const ToolDefinition& b) {
 }
 
 ToolTimeline::State* ToolTimeline::find(const std::string& name) {
-    for (auto& [key, state] : states_) {
-        if (key == name) { return &state; }
-    }
+    const auto touched = position_.find(name);
+    if (touched != position_.end()) { return &states_[touched->second].second; }
     for (const ToolDefinition& tool : request_.tools) {
         if (tool.name != name) { continue; }
         State state;
@@ -1534,7 +1562,11 @@ ToolTimeline::State* ToolTimeline::find(const std::string& name) {
         state.definition = tool;
         state.definition.cache_boundary_after.reset();
         state.shown = !tool.deferred;
-        return &states_.emplace_back(name, std::move(state)).second;
+        // First touch of this name: the declaration scan above runs once per name, not per block.
+        const std::size_t position = states_.size();
+        states_.emplace_back(name, std::move(state));
+        position_.emplace(name, position);
+        return &states_[position].second;
     }
     return nullptr;
 }
@@ -1701,12 +1733,10 @@ ChatTurn ToolTimeline::system_message(const Json& content, std::size_t index) {
 }
 
 const ToolDefinition* ToolTimeline::current(const std::string& name) const {
-    for (const auto& [key, state] : states_) {
-        if (key == name) {
-            return !state.withdrawn && (state.declared == nullptr || state.redefined) ? &state.definition : nullptr;
-        }
-    }
-    return nullptr;
+    const auto touched = position_.find(name);
+    if (touched == position_.end()) { return nullptr; }
+    const State& state = states_[touched->second].second;
+    return !state.withdrawn && (state.declared == nullptr || state.redefined) ? &state.definition : nullptr;
 }
 
 void ToolTimeline::finalize(GenerationRequest& request) const {
@@ -2184,9 +2214,7 @@ std::vector<AnthropicToolSearch> parse_common_prompt(const Json& body, Generatio
     {
         ToolTimeline timeline(request, searches);
         std::optional<RequestedReasoningEffort> message_effort;
-        parse_messages(body, request,
-                       LoweringContext{.request = request, .searches = searches, .timeline = &timeline},
-                       message_effort);
+        parse_messages(body, request, LoweringContext(request, searches, &timeline), message_effort);
         timeline.finalize(request);
         validate_tool_choice(request);
         parse_thinking(body, request);

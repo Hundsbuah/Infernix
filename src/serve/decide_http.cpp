@@ -4,6 +4,7 @@
 #include "serve/http_transport.h"
 #include "serve/openai_common.h"
 #include "serve/request_events.h"
+#include "serve/request_validation.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -72,7 +73,6 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     }
 
     struct QuestionRun {
-        GenerationRequest generation;
         std::vector<infernix::MediaGeometry> media;
         std::optional<PreparedRequest> prepared;
         std::shared_ptr<RequestLifecycle> lifecycle;
@@ -85,12 +85,17 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     };
     const auto disconnected = [&req] { return client_disconnected(req); };
     std::vector<QuestionRun> runs(request.questions.size());
-    for (std::size_t q = 0; q < runs.size(); ++q) {
-        runs[q].generation =
-            question_request(request, request.questions[q], decide_labels_, schedules[q]);
-    }
 
-    const auto prepare = [&](QuestionRun& run) {
+    const auto prepare = [&](QuestionRun& run, const DecideQuestion& question,
+                            const std::optional<DecideSchedule>& schedule) {
+        // The prompt lives only while its request is submitted. It carries the whole request state
+        // again, so one per question held for the response's lifetime would multiply the body by the
+        // question count; rendering it per wave leaves at most a wave's worth alive (the `prepared`
+        // requests below are what a wave holds at once, by design).
+        GenerationRequest generation = question_request(request, question, decide_labels_, schedule);
+        // --deny-remote-media refuses here, before any backend sees the request: the fetch is the
+        // server's egress, and the owner's opt-out ends it at the protocol boundary.
+        reject_remote_media_sources(generation, options_.deny_remote_media);
         const std::uint64_t req_id = ++request_seq_;
         const RequestLogMetadata metadata{
             .http_request_id        = res.get_header_value("x-request-id"),
@@ -103,23 +108,23 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
         };
         try {
             run.prepared.emplace(service_->prepare(
-                run.generation, GenerationConsumerMode::Aggregate,
+                generation, GenerationConsumerMode::Aggregate,
                 infernix::GenerationObservationOptions{.phase_timings = true,
                                                        .progress      = progress_observer(req_id)},
                 disconnected));
             run.media = run.prepared->media;
             run.lifecycle = begin_request(make_request_log_context(
-                req_id, "decide", run.generation, metadata, *run.prepared));
+                req_id, "decide", generation, metadata, *run.prepared));
         } catch (const ApiException& exception) {
             run.prepared.reset(); // a throw after prepare (the log record's start): finish must not run it
             record_request_rejected(make_request_rejection_log_context(
-                req_id, "decide", run.generation, metadata, exception.error()));
+                req_id, "decide", generation, metadata, exception.error()));
             run.error = exception.error();
         } catch (const std::exception& exception) {
             run.prepared.reset(); // as above: no lifecycle to report its outcome to
             ApiError error = internal_error(exception.what(), "internal_error");
             record_request_rejected(make_request_rejection_log_context(
-                req_id, "decide", run.generation, metadata, error));
+                req_id, "decide", generation, metadata, error));
             run.error = std::move(error);
         }
     };
@@ -168,11 +173,13 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     // submit: every later question over the same state then reuses the evidence prefix. The rest
     // run in waves of the Engine's lane count, each wave fully submitted before any is awaited.
     const std::size_t wave = std::max<std::size_t>(1, service_->engine_options().max_concurrency);
-    prepare(runs.front());
+    prepare(runs.front(), request.questions.front(), schedules.front());
     finish(runs.front(), request.questions.front(), schedules.front());
     for (std::size_t begin = 1; begin < runs.size() && !disconnected(); begin += wave) {
         const std::size_t end = std::min(runs.size(), begin + wave);
-        for (std::size_t q = begin; q < end; ++q) { prepare(runs[q]); }
+        for (std::size_t q = begin; q < end; ++q) {
+            prepare(runs[q], request.questions[q], schedules[q]);
+        }
         for (std::size_t q = begin; q < end; ++q) {
             finish(runs[q], request.questions[q], schedules[q]);
         }

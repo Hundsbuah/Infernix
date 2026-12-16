@@ -34,12 +34,33 @@ std::size_t estimate_turn_bytes(const ChatTurn& turn) {
     return bytes;
 }
 
+// What one retained json value costs. `dump().size()` counts the wire text; the store keeps the
+// tree, where every array element is a `basic_json` inside a vector and every object entry a map
+// node with its own key string, so a stored value costs materially more than the text it serializes
+// to. The tree walk here is the one dump() already makes on the same value.
+constexpr std::size_t kJsonObjectNodeBytes = 64; // the map node's links, beside the pair it holds
+
+std::size_t json_tree_bytes(const nlohmann::json& value) {
+    std::size_t bytes = sizeof(nlohmann::json);
+    if (value.is_object()) {
+        for (const auto& [key, item] : value.items()) {
+            bytes += kJsonObjectNodeBytes + sizeof(std::string) + key.size() + json_tree_bytes(item);
+        }
+    } else if (value.is_array()) {
+        for (const nlohmann::json& item : value) { bytes += json_tree_bytes(item); }
+    }
+    return bytes;
+}
+
+// A stored json value: its text as retained bytes and the nodes that hold it.
+std::size_t retained_json_bytes(const nlohmann::json& value) {
+    return json_tree_bytes(value) + value.dump().size();
+}
+
 std::size_t record_envelope_bytes(const StoredOpenAIResponse& record) {
     std::size_t bytes =
-        sizeof(StoredOpenAIResponse) + record.id.size() + record.response.dump().size();
-    for (const nlohmann::json& item : record.input_items) {
-        bytes += sizeof(nlohmann::json) + item.dump().size();
-    }
+        sizeof(StoredOpenAIResponse) + record.id.size() + retained_json_bytes(record.response);
+    for (const nlohmann::json& item : record.input_items) { bytes += retained_json_bytes(item); }
     return bytes;
 }
 
@@ -122,7 +143,7 @@ void OpenAIResponsesStore::check_input_capacity(const OpenAIResponseContext& pre
                                                 const std::vector<nlohmann::json>& input_items) const {
     std::size_t bytes = sizeof(StoredOpenAIResponse) + (previous ? previous->cumulative_bytes : 0U);
     for (const ChatTurn& turn : input_turns) { bytes += estimate_turn_bytes(turn); }
-    for (const nlohmann::json& item : input_items) { bytes += sizeof(nlohmann::json) + item.dump().size(); }
+    for (const nlohmann::json& item : input_items) { bytes += retained_json_bytes(item); }
     if (bytes <= max_bytes_) { return; }
     ApiError error;
     error.status  = 400;

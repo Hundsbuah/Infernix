@@ -2,11 +2,11 @@
 // loopback HTTP through the real routes, against a backend that scripts each generation's events and its ending: an
 // answer; an API error and an unexpected exception after streamed text; an API error before any event; an event the
 // protocol's encoder refuses (a render failure during the generation); terminal output that contradicts what was
-// streamed (a render failure of the terminal events); a cancelled generation; and a client that closes the connection
-// mid-stream (the generation must see the route's cancellation predicate turn true). Each case checks how the stream
-// ends (its terminal events, the protocol's error event with its message, code and type, or cut) and the request's
-// operational log records, whole: done, failed or cancelled, and a response failure, with their phases. Refusals
-// before a stream starts are test_http_stream_refusals'.
+// streamed or holds a call the stream never opened (a render failure of the terminal events); a cancelled
+// generation; and a client that closes the connection mid-stream (the generation must see the route's cancellation
+// predicate turn true). Each case checks how the stream ends (its terminal events, the protocol's error event with
+// its message, code and type, or cut) and the request's operational log records, whole: done, failed or cancelled,
+// and a response failure, with their phases. Refusals before a stream starts are test_http_stream_refusals'.
 //
 // With INFERNIX_STREAM_FAILURES_DUMP set to a folder, each stream and its log records are also written there with
 // ids and times masked, for a byte comparison of two builds.
@@ -209,6 +209,22 @@ std::vector<Case> cases(const std::shared_ptr<std::atomic<bool>>& drop_seen) {
              start(sink, prompt);
              content(sink, "Hello");
              return answer("Bye.");
+         },
+         Ending::Error, {"done | {p}", "response failed during response rendering | HTTP 500 | internal error: *"}},
+        // The outcome holds more calls than the stream opened: an encoder cannot pair its streamed call ids with the
+        // outcome's calls, which is the bound every encoder's terminal events read their streamed calls under.
+        {"missing_streamed_call",
+         [](const StreamSink& sink, int prompt, const std::function<bool()>&) {
+             start(sink, prompt);
+             content(sink, "Hel");
+             if (sink.on_tool_call) {
+                 sink.on_tool_call(infernix::ToolCallDelta{
+                     .index = 0, .name = "lookup", .arguments = "{}", .complete = true});
+             }
+             GenerationOutcome outcome = answer("Hel");
+             outcome.tool_calls        = {infernix::GeneratedToolCall{.name = "lookup", .arguments_json = "{}"},
+                                          infernix::GeneratedToolCall{.name = "again", .arguments_json = "{}"}};
+             return outcome;
          },
          Ending::Error, {"done | {p}", "response failed during response rendering | HTTP 500 | internal error: *"}},
         {"cancelled",

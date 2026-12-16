@@ -2,7 +2,6 @@
 #include "serve/openai_common.h"
 #include "serve/request_validation.h"
 
-#include <algorithm>
 #include <deque>
 #include <iterator>
 #include <optional>
@@ -165,9 +164,10 @@ infernix::product::media_acquire::Source parse_video_source(const Json& part) {
     return media_source(part.at("video_url").get<std::string>(), "input_video.video_url");
 }
 
-void apply_shared_breakpoint(ContentPart& part, const Json& wire, std::size_t& breakpoint_count) {
+// The breakpoint a content part declares. How many a request may carry is decided once, later, by
+// apply_openai_prompt_cache_policy(), which keeps the last ones.
+void apply_shared_breakpoint(ContentPart& part, const Json& wire) {
     if (!parse_openai_prompt_cache_breakpoint(wire, "input")) { return; }
-    ++breakpoint_count;
     part.cache_boundary_after = CacheBoundary{};
 }
 
@@ -177,13 +177,12 @@ struct ParsedMessage {
 };
 
 void append_message_text(ParsedMessage& parsed, Json& content, const std::string& text,
-                         const std::string& wire_type, const Json* wire,
-                         std::size_t& breakpoint_count) {
+                         const std::string& wire_type, const Json* wire) {
     ContentPart part;
     part.kind     = ContentKind::Text;
     part.text     = text;
     part.type_raw = wire_type;
-    if (wire != nullptr) { apply_shared_breakpoint(part, *wire, breakpoint_count); }
+    if (wire != nullptr) { apply_shared_breakpoint(part, *wire); }
     parsed.turn.content.push_back(std::move(part));
 
     Json canonical;
@@ -207,7 +206,7 @@ void append_message_text(ParsedMessage& parsed, Json& content, const std::string
 }
 
 void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage& parsed,
-                                Json& content, std::size_t& breakpoint_count) {
+                                Json& content) {
     if (!value.is_object() || !value.contains("type") || !value.at("type").is_string()) {
         bad_request("input message content parts must have a string type", "input");
     }
@@ -216,8 +215,7 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
         if (!value.contains("text") || !value.at("text").is_string()) {
             bad_request("input_text must contain a string text", "input");
         }
-        append_message_text(parsed, content, value.at("text").get<std::string>(), type, &value,
-                            breakpoint_count);
+        append_message_text(parsed, content, value.at("text").get<std::string>(), type, &value);
         return;
     }
     if (type == "output_text") {
@@ -235,8 +233,7 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
             !value.at("logprobs").is_array()) {
             bad_request("output_text.logprobs must be an array", "input");
         }
-        append_message_text(parsed, content, value.at("text").get<std::string>(), type, &value,
-                            breakpoint_count);
+        append_message_text(parsed, content, value.at("text").get<std::string>(), type, &value);
         return;
     }
     if (type == "refusal") {
@@ -246,8 +243,7 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
         if (!value.contains("refusal") || !value.at("refusal").is_string()) {
             bad_request("refusal must contain a string refusal", "input");
         }
-        append_message_text(parsed, content, value.at("refusal").get<std::string>(), type, &value,
-                            breakpoint_count);
+        append_message_text(parsed, content, value.at("refusal").get<std::string>(), type, &value);
         return;
     }
     if (type == "input_image") {
@@ -259,7 +255,7 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
         part.type_raw = type;
         part.source   = parse_image_source(value);
         part.image_max_long_side = image_detail_long_side(image_detail(value));
-        apply_shared_breakpoint(part, value, breakpoint_count);
+        apply_shared_breakpoint(part, value);
         parsed.turn.content.push_back(std::move(part));
         Json canonical{
             {"type", "input_image"}, {"image_url", value.at("image_url")}, {"detail", image_detail(value)}};
@@ -301,8 +297,7 @@ void parse_message_content_part(const Json& value, ChatRole role, ParsedMessage&
     bad_request("unsupported message content type: " + type, "input", "modality_not_supported");
 }
 
-ParsedMessage parse_message_item(const Json& item, std::size_t index,
-                                 std::size_t& breakpoint_count) {
+ParsedMessage parse_message_item(const Json& item, std::size_t index) {
     if (!item.contains("role") || !item.at("role").is_string()) {
         bad_request("input message " + std::to_string(index) + " must contain a string role",
                     "input");
@@ -338,10 +333,10 @@ ParsedMessage parse_message_item(const Json& item, std::size_t index,
     if (item.at("content").is_string()) {
         append_message_text(parsed, content, item.at("content").get<std::string>(),
                             parsed_role == ChatRole::Assistant ? "output_text" : "input_text",
-                            nullptr, breakpoint_count);
+                            nullptr);
     } else if (item.at("content").is_array()) {
         for (const Json& value : item.at("content")) {
-            parse_message_content_part(value, parsed_role, parsed, content, breakpoint_count);
+            parse_message_content_part(value, parsed_role, parsed, content);
         }
     } else {
         bad_request("input message content must be a string or array", "input");
@@ -494,18 +489,18 @@ ToolCall parse_custom_tool_call_item(
     return call;
 }
 
-ContentPart tool_output_text(std::string text, const Json* wire, std::size_t& breakpoint_count) {
+ContentPart tool_output_text(std::string text, const Json* wire) {
     ContentPart part;
     part.kind     = ContentKind::Text;
     part.type_raw = "input_text";
     part.text     = std::move(text);
-    if (wire != nullptr) { apply_shared_breakpoint(part, *wire, breakpoint_count); }
+    if (wire != nullptr) { apply_shared_breakpoint(part, *wire); }
     return part;
 }
 
 // A function_call_output, or with `custom` a custom_tool_call_output (the same output encoding).
 ChatTurn parse_function_call_output_item(
-    const Json& item, Json& canonical, std::size_t& breakpoint_count,
+    const Json& item, Json& canonical,
     std::unordered_map<std::string, OpenAIResponsesFunctionIdentity>& identities,
     bool custom = false) {
     const std::string kind = custom ? "custom_tool_call_output" : "function_call_output";
@@ -540,8 +535,7 @@ ChatTurn parse_function_call_output_item(
         turn.tool_result_name = lower_function_identity(*asserted_identity, identities, "input");
     }
     if (item.at("output").is_string()) {
-        turn.content.push_back(
-            tool_output_text(item.at("output").get<std::string>(), nullptr, breakpoint_count));
+        turn.content.push_back(tool_output_text(item.at("output").get<std::string>(), nullptr));
     } else if (item.at("output").is_array()) {
         for (const Json& value : item.at("output")) {
             if (!value.is_object() || !value.contains("type") || !value.at("type").is_string()) {
@@ -552,15 +546,14 @@ ChatTurn parse_function_call_output_item(
                 if (!value.contains("text") || !value.at("text").is_string()) {
                     bad_request("tool result input_text must contain a string text", "input");
                 }
-                turn.content.push_back(tool_output_text(value.at("text").get<std::string>(), &value,
-                                                        breakpoint_count));
+                turn.content.push_back(tool_output_text(value.at("text").get<std::string>(), &value));
             } else if (type == "input_image") {
                 ContentPart part;
                 part.kind     = ContentKind::Image;
                 part.type_raw = type;
                 part.source   = parse_image_source(value);
                 part.image_max_long_side = image_detail_long_side(image_detail(value));
-                apply_shared_breakpoint(part, value, breakpoint_count);
+                apply_shared_breakpoint(part, value);
                 turn.content.push_back(std::move(part));
             } else if (type == "input_file") {
                 ContentPart part = parse_openai_file_input(value, "input", true);
@@ -682,12 +675,11 @@ parse_loaded_tools(const Json& tools,
     static const std::unordered_set<std::string> namespace_members = {"type", "name", "description",
                                                                       "tools"};
     std::vector<ToolDefinition> loaded;
+    // The names are the request's, so the accepted set is indexed: scanning `loaded` per entry would
+    // make the parse quadratic in one body.
+    std::unordered_set<std::string> loaded_names;
     const auto add = [&](ParsedFunctionTool parsed) {
-        if (std::any_of(loaded.begin(), loaded.end(), [&](const ToolDefinition& tool) {
-                return tool.name == parsed.definition.name;
-            })) {
-            return;
-        }
+        if (!loaded_names.insert(parsed.definition.name).second) { return; }
         parsed.definition.deferred     = false;
         parsed.definition.schema_param = "input";
         loaded.push_back(std::move(parsed.definition));
@@ -873,7 +865,6 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
     }
 
     AssistantInputRun assistant;
-    std::size_t breakpoint_count = 0;
     std::unordered_set<std::string> item_ids;
     std::deque<std::string> pending_hosted_searches;
     for (std::size_t index = 0; index < values.size(); ++index) {
@@ -895,7 +886,7 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
 
         Json canonical;
         if (type == "message") {
-            ParsedMessage message = parse_message_item(item, index, breakpoint_count);
+            ParsedMessage message = parse_message_item(item, index);
             canonical             = std::move(message.canonical);
             if (message.turn.role == ChatRole::Assistant) {
                 assistant.append_message(std::move(message.turn), index);
@@ -910,8 +901,8 @@ void parse_input(const Json& input, OpenAIResponsesPromptRequest& out,
         } else if (type == "custom_tool_call") {
             assistant.append_call(parse_custom_tool_call_item(item, canonical, identities));
         } else if (type == "function_call_output" || type == "custom_tool_call_output") {
-            ChatTurn result = parse_function_call_output_item(item, canonical, breakpoint_count,
-                                                              identities, type == "custom_tool_call_output");
+            ChatTurn result = parse_function_call_output_item(item, canonical, identities,
+                                                              type == "custom_tool_call_output");
             assistant.flush(out.input_turns);
             out.input_turns.push_back(std::move(result));
         } else if (type == "tool_search_call") {

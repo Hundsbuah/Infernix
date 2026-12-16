@@ -222,6 +222,7 @@ struct ServeOptions {
     bool end_turn_in_thinking = false;
     int default_max_tokens = kDefaultMaxTokens;
     bool enable_cors       = false; // send permissive CORS headers for browser UIs
+    bool deny_remote_media = false; // --deny-remote-media: refuse request-named HTTP(S) media sources
     bool log_colours       = false; // --log-colours on|off: colour the console stats lines
     // --log-stats-panel on|off: pin the session statistics beneath the console log (terminal only).
     bool log_stats_panel = true;
